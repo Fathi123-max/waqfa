@@ -762,6 +762,193 @@ select.timeinput { appearance: none; -webkit-appearance: none; cursor: pointer; 
   .stats-grid { grid-template-columns: repeat(4, 1fr); }
   .tadabbur-card .field-row { grid-template-columns: 1fr 1fr; }
 }
+/* ============================================================
+   الهاتف أولًا — PWA
+   أهداف لمس ≥٤٤px، لا تكبير تلقائي للمدخلات، مناطق آمنة كاملة،
+   شبكات مرنة بدل التمرير الأفقي المخفي.
+   ============================================================ */
+:root { --pad: 16px; }
+
+/* إلغاء تأخير النقر المزدوج على كل العناصر التفاعلية */
+button, a, label, summary, select, input { touch-action: manipulation; }
+
+/* منع تكبير iOS التلقائي عند تركيز الحقول (font-size ≥ 16) */
+.input, .textarea, .select, select.timeinput { font-size: 16px; }
+.textarea { font-size: 16px; }
+
+/* حشوة جانبية تحترم نتوء الشاشة (landscape notch) في الاتجاهين */
+.app { padding-inline: var(--pad); padding-left: max(var(--pad), env(safe-area-inset-left)); padding-right: max(var(--pad), env(safe-area-inset-right)); }
+.topbar { margin-inline: calc(var(--pad) * -1); padding-left: max(18px, env(safe-area-inset-left)); padding-right: max(18px, env(safe-area-inset-right)); }
+.tabbar { padding-left: max(8px, env(safe-area-inset-left)); padding-right: max(8px, env(safe-area-inset-right)); }
+.toast-stack { padding-left: max(16px, env(safe-area-inset-left)); padding-right: max(16px, env(safe-area-inset-right)); }
+
+@media (pointer: coarse) {
+  /* أهداف لمس مريحة بالإصبع */
+  .task-check { width: 44px; height: 44px; margin-top: -6px; margin-bottom: -6px; }
+  .chip { min-width: 44px; min-height: 40px; }
+  .chip-btn { min-height: 40px; padding: 9px 14px; }
+  .btn-sm { min-height: 42px; }
+  .seg button { height: 44px; }
+  .r-del { width: 44px; height: 44px; }
+  .modal .modal-close { width: 44px; height: 44px; }
+  .switch { width: 52px; height: 44px; display: grid; align-items: center; }
+  .switch .track { height: 30px; top: 50%; bottom: auto; transform: translateY(-50%); }
+  .switch .track::after { top: 5px; width: 20px; height: 20px; }
+  .switch input:checked + .track::after { transform: translateX(-22px); }
+  [dir='rtl'] .switch input:checked + .track::after { transform: translateX(-22px); }
+  .acc summary { min-height: 56px; }
+  .timeinput { min-height: 44px; }
+  .level-item { min-height: 60px; }
+}
+
+/* نفس الأهداف على الشاشات الضيقة حتى لو لم يُطابَق pointer:coarse (محاكاة/أجهزة هجينة) */
+@media (max-width: 720px) {
+  .task-check { width: 42px; height: 42px; margin-top: -5px; margin-bottom: -5px; }
+  .chip { min-height: 40px; }
+  .chip-btn { min-height: 40px; }
+  .btn-sm { min-height: 42px; }
+  .seg button { height: 44px; }
+  .r-del { width: 42px; height: 42px; }
+  .modal .modal-close { width: 42px; height: 42px; }
+  .timeinput { min-height: 44px; }
+  .acc summary { min-height: 54px; }
+}
+
+/* الشريط السفلي: عناوين أكبر قليلًا وهدف لمس أوضح */
+.tab { font-size: 10.5px; min-height: 52px; }
+.tab .ico { width: 23px; height: 23px; }
+
+/* التاريخ: التفاف آمن بدل القص */
+.date-line { flex-wrap: wrap; row-gap: 2px; }
+.date-main, .date-greg { min-width: 0; overflow-wrap: anywhere; }
+.date-greg { text-align: end; }
+
+/* عنوان البطل مرن مع عرض الشاشة */
+.hero-title { font-size: clamp(21px, 6.4vw, 27px); overflow-wrap: anywhere; }
+.path-level-no .no { font-size: clamp(48px, 14vw, 64px); }
+.stat b { font-size: clamp(21px, 6vw, 26px); }
+
+/* الشرائح تلتف بدل أن تختفي خلف تمرير أفقي */
+.chips { flex-wrap: wrap; overflow-x: visible; }
+.stepper { display: inline-flex; align-items: center; gap: 6px; margin-top: 8px; }
+.stepper .step-btn {
+  width: 44px; height: 40px; border-radius: 12px; flex: none;
+  border: 1px solid var(--line-soft); background: var(--input); color: var(--gold-hi);
+  display: grid; place-items: center; transition: transform .15s var(--ease), background .2s;
+}
+.stepper .step-btn:active { transform: scale(.93); background: var(--gold-dim); }
+.stepper .step-btn .ico { width: 17px; height: 17px; }
+.stepper .step-val { min-width: 52px; text-align: center; font-size: 13px; font-weight: 800; color: var(--text); font-variant-numeric: tabular-nums; }
+
+/* السبحة: المسبقات تلتف لصفّين بدل التمرير */
+.tasbih-presets { flex-wrap: wrap; overflow-x: visible; justify-content: center; }
+.tasbih-presets .chip { height: 40px; }
+
+/* التذكيرات: الوقت والمفاتيح في صف، والنص كاملًا تحته دون قص */
+.reminder-row { flex-wrap: wrap; row-gap: 6px; }
+.reminder-row select.timeinput { order: 1; }
+.reminder-row .switch { order: 2; margin-inline-start: auto; }
+.reminder-row .r-del { order: 3; }
+.reminder-row .r-txt { order: 4; flex: 1 1 100%; min-width: 0; }
+.reminder-row .r-txt span { white-space: normal; overflow: visible; text-overflow: clip; }
+
+/* خريطة الحرارة: خلايا مرنة بعرض البطاقة وقابلة للمس */
+.heatmap-wrap { overflow-x: visible; }
+.hm-flex { align-items: stretch; }
+.hm-flex .heatmap { grid-template-columns: repeat(13, 1fr); grid-template-rows: repeat(7, 1fr); width: 100%; }
+.hm-days { grid-template-rows: repeat(7, 1fr); align-items: stretch; }
+.hm-days span { display: grid; place-items: center; }
+.hm-cell { width: auto; height: auto; aspect-ratio: 1 / 1; min-width: 0; }
+button.hm-cell { border: 0; padding: 0; cursor: pointer; }
+button.hm-cell:active { transform: scale(.88); }
+.hm-legend .hm-cell { width: 11px; height: 11px; }
+
+/* الأذكار التفاعلية: صف كامل قابل للمس */
+.dhikr { display: block; width: 100%; text-align: start; padding: 13px 4px; margin-inline: -4px; border-radius: 12px; min-height: 48px; }
+button.dhikr:active { background: var(--gold-dim); }
+.dhikr.is-done { background: var(--green-dim); }
+.dhikr.is-done .dhikr-text { color: var(--muted); }
+.dhikr-count { font-variant-numeric: tabular-nums; }
+.dhikr-count .ico { width: 13px; height: 13px; vertical-align: -2px; }
+.dhikr.is-done .dhikr-count { background: var(--green); color: #052017; }
+
+/* عدّاد القرآن */
+.quran-tracker { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 12px; padding-top: 12px; border-top: 1px dashed var(--line-soft); }
+.quran-tracker .qt-txt { flex: 1; min-width: 140px; font-size: 12px; color: var(--muted); line-height: 1.8; }
+.quran-tracker .qt-txt b { color: var(--gold-hi); }
+
+/* بطاقة المواقيت */
+.prayer-card .prayer-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 12px; }
+.prayer-cell { padding: 10px 6px; border-radius: 13px; border: 1px solid var(--line-soft); background: var(--input); text-align: center; }
+.prayer-cell b { display: block; font-size: 15px; font-weight: 800; font-variant-numeric: tabular-nums; }
+.prayer-cell span { font-size: 10.5px; color: var(--muted); }
+.prayer-cell.next { border-color: var(--line); background: var(--gold-dim); }
+.prayer-cell.next b { color: var(--gold-hi); }
+.prayer-countdown { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 12.5px; color: var(--muted); }
+.prayer-countdown b { color: var(--gold-hi); font-variant-numeric: tabular-nums; }
+.prayer-countdown .ico { color: var(--gold); }
+
+/* وضع اليوم الخفيف + بانرات المناسبات */
+.light-chip { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 6px 12px; border-radius: 99px; border: 1px solid var(--line-soft); background: var(--input); color: var(--muted); font-size: 11.5px; font-weight: 700; }
+.light-chip.on { background: var(--green-dim); border-color: color-mix(in srgb, var(--green) 40%, transparent); color: var(--green); }
+.light-chip .ico { width: 14px; height: 14px; }
+.occasion-banner { display: flex; gap: 10px; align-items: flex-start; padding: 13px 15px; border-radius: var(--r); border: 1px solid var(--line); background: linear-gradient(150deg, var(--gold-dim), transparent 70%), var(--card); font-size: 12.5px; line-height: 1.9; color: var(--muted); margin-top: 14px; }
+.occasion-banner .ico { color: var(--gold); flex: none; margin-top: 3px; }
+.occasion-banner b { color: var(--gold-hi); }
+
+/* رؤى المحاسبة */
+.insight-row { display: flex; align-items: center; gap: 10px; padding: 11px 0; border-bottom: 1px solid var(--line-soft); font-size: 12.5px; }
+.insight-row:last-child { border-bottom: 0; }
+.insight-row .ins-ico { width: 36px; height: 36px; border-radius: 11px; display: grid; place-content: center; flex: none; background: var(--gold-dim); border: 1px solid var(--line); color: var(--gold); }
+.insight-row .ins-ico.down { background: var(--danger-dim); border-color: color-mix(in srgb, var(--danger) 35%, transparent); color: var(--danger); }
+.insight-row b { display: block; font-size: 13px; }
+.insight-row span { color: var(--faint); font-size: 11px; line-height: 1.7; display: block; }
+.insight-row .ins-pct { margin-inline-start: auto; font-size: 17px; font-weight: 800; color: var(--gold-hi); font-variant-numeric: tabular-nums; flex: none; }
+
+/* قفل التطبيق */
+.lock-inner { width: 100%; max-width: 360px; margin: auto; text-align: center; }
+.lock-pin { font-size: 22px; text-align: center; letter-spacing: 10px; font-variant-numeric: tabular-nums; }
+
+/* زر التهيئة ثابت أسفل الشاشة على الهاتف */
+@media (max-width: 559px) {
+  .ob-actions { position: sticky; bottom: 0; padding: 10px 0 calc(6px + env(safe-area-inset-bottom)); background: linear-gradient(to top, var(--bg) 72%, transparent); z-index: 2; }
+  .ob-actions .btn { min-height: 52px; font-size: 15px; }
+  .modal-actions { flex-direction: column; }
+  .modal-actions .btn { width: 100%; }
+  .stats-grid { gap: 8px; }
+  .hero-head { gap: 12px; }
+}
+
+/* شاشات صغيرة جدًا (≤360): إحكام إضافي */
+@media (max-width: 380px) {
+  :root { --pad: 14px; }
+  .card { padding: 15px; border-radius: 19px; }
+  .hero { padding: 16px; }
+  .ring-wrap { width: 92px; height: 92px; flex: none; }
+  .ring-center b { font-size: 23px; }
+  .tasbih-tap { width: min(196px, 62vw); height: min(196px, 62vw); }
+  .tasbih-tap b { font-size: clamp(42px, 14vw, 58px); }
+  .prayer-card .prayer-grid { grid-template-columns: repeat(3, 1fr); }
+  .btn-row .btn { flex: 1 1 auto; }
+  .setting-row .btn { flex: none; }
+  .section-title { font-size: 20px; }
+  .topbar { padding-top: calc(10px + env(safe-area-inset-top)); padding-bottom: 10px; }
+}
+
+/* هاتف أفقي قصير: تقليص الارتفاعات حتى لا تختفي الأزرار */
+@media (max-height: 500px) and (orientation: landscape) {
+  .hero-title { font-size: 21px; }
+  .ring-wrap { width: 78px; height: 78px; }
+  .ring-center b { font-size: 20px; }
+  .tasbih-tap { width: 138px; height: 138px; }
+  .tasbih-tap b { font-size: 40px; }
+  .tasbih-phrase { min-height: 0; font-size: 20px; }
+  .path-level-no .no { font-size: 42px; }
+  .ob-mark { width: 54px; height: 54px; margin-bottom: 8px; }
+  .ob-title { font-size: 30px; }
+  .ob-ayah { margin-top: 10px; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
 }

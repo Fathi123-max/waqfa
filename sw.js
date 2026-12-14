@@ -1,5 +1,5 @@
 /* وَقْفَة — Service Worker */
-const VERSION = 'waqfa-v1.2.0';
+const VERSION = 'waqfa-v1.3.0';
 const SHELL = [
   './',
   './index.html',
@@ -50,6 +50,22 @@ self.addEventListener('fetch', event => {
           return res;
         })
         .catch(() => caches.match('./index.html').then(r => r || caches.match('./')))
+    );
+    return;
+  }
+
+  // ملفات الكود: الشبكة أولًا حتى لا يعلق المستخدمون على نسخة قديمة، والذاكرة المؤقتة احتياطًا دون اتصال
+  if (/\.(js|css)(\?.*)?$/.test(url.pathname)) {
+    event.respondWith(
+      fetch(req)
+        .then(res => {
+          if (res && res.ok) {
+            const copy = res.clone();
+            caches.open(VERSION).then(c => c.put(req, copy)).catch(() => {});
+          }
+          return res;
+        })
+        .catch(() => caches.match(req))
     );
     return;
   }

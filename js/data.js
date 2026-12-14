@@ -8,7 +8,7 @@ const PROGRAM = {
   title: 'وَقْفَة',
   subtitle: 'وقفة مع النفس',
   tagline: 'حَاسِبُوا أَنْفُسَكُمْ قَبْلَ أَنْ تُحَاسَبُوا',
-  version: '1.2.0',
+  version: '1.3.0',
   minLevelDays: 21,       // أقل مدة قبل الترقية
   successRatio: 0.6,      // نسبة أيام النجاح المطلوبة داخل المستوى
   dayThreshold: 0.6       // نسبة اليوم لتُعدّ ناجحة
@@ -518,6 +518,45 @@ const DEFAULT_REMINDERS = [
   { id: 'nawm', time: '22:15', title: 'أذكار النوم', body: 'اختم يومك بأذكار النوم والاستغفار.', enabled: true }
 ];
 
+/* ---------------------------------- مواقيت الصلاة (حساب محلي تقريبي) ---------------------------------- */
+/* خوارزمية شمسية مبسّطة تعمل دون اتصال: ميل الشمس + معادلة الوقت + زاوية الارتفاع لكل صلاة.
+   الدقّة عادةً خلال دقائق قليلة لمعظم خطوط العرض المأهولة. */
+function prayerTimesFor(date, lat, lng, asrFactor) {
+  const RAD = Math.PI / 180;
+  const d = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+  const jan1 = new Date(d.getFullYear(), 0, 1);
+  const dayOfYearN = Math.floor((d - jan1) / 86400000) + 1;
+  const declRad = -23.44 * RAD * Math.cos((2 * Math.PI / 365) * (dayOfYearN + 10));
+  const declDeg = declRad / RAD;
+  const B = (2 * Math.PI / 365) * (dayOfYearN - 81);
+  const eqTimeMin = 9.87 * Math.sin(2 * B) - 7.53 * Math.cos(B) - 1.5 * Math.sin(B);
+  const tzHours = -d.getTimezoneOffset() / 60;
+  const solarNoon = 12 - eqTimeMin / 60 - lng / 15 + tzHours; // ساعات
+  const latRad = lat * RAD;
+  function hourAngle(altDeg) {
+    const alt = altDeg * RAD;
+    let cosH = (Math.sin(alt) - Math.sin(latRad) * Math.sin(declRad)) / (Math.cos(latRad) * Math.cos(declRad));
+    cosH = Math.max(-1, Math.min(1, cosH));
+    return Math.acos(cosH) / RAD / 15; // ساعات
+  }
+  const factor = Number(asrFactor) === 2 ? 2 : 1; // ١ شافعي، ٢ حنفي
+  const asrAlt = Math.atan(1 / (factor + Math.tan(Math.abs(lat - declDeg) * RAD))) / RAD;
+  function at(hours) {
+    const t = new Date(d);
+    t.setMinutes(Math.round(hours * 60), 0, 0);
+    return t;
+  }
+  const hSun = hourAngle(-0.833);
+  return {
+    fajr: at(solarNoon - hourAngle(-18)),
+    sunrise: at(solarNoon - hSun),
+    dhuhr: at(solarNoon),
+    asr: at(solarNoon + hourAngle(asrAlt)),
+    maghrib: at(solarNoon + hSun),
+    isha: at(solarNoon + hourAngle(-18))
+  };
+}
+
 /* تصدير للـ window (بدون وحدات) */
 window.PROGRAM = PROGRAM;
 window.LEVELS = LEVELS;
@@ -529,3 +568,4 @@ window.TASBIH_PRESETS = TASBIH_PRESETS;
 window.BADGES = BADGES;
 window.DEFAULT_REMINDERS = DEFAULT_REMINDERS;
 window.GROUP_META = GROUP_META;
+window.prayerTimesFor = prayerTimesFor;

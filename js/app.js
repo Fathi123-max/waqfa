@@ -9,7 +9,13 @@
   const $ = (sel, root) => (root || document).querySelector(sel);
   const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
   const DIGITS = '٠١٢٣٤٥٦٧٨٩';
-  const arNum = n => String(n).replace(/\d/g, d => DIGITS[+d]);  const pct = p => arNum(Math.round(p * 100));
+  const arNum = n => {
+    let western = false;
+    try { western = !!(state && state.settings && state.settings.digits === 'western'); } catch (e) { western = false; }
+    const s = String(n);
+    return western ? s : s.replace(/\d/g, d => DIGITS[+d]);
+  };
+  const pct = p => arNum(Math.round(p * 100));
   const pad = n => String(n).padStart(2, '0');
   const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const icon = (name, cls) => `<svg class="ico ${cls || ''}" aria-hidden="true"><use href="#i-${name}"></use></svg>`;
@@ -94,20 +100,25 @@
       days: {},
       settings: {
         theme: 'dark',
+        digits: 'arabic',
         notify: false,
         reminders: DEFAULT_REMINDERS.map(r => Object.assign({}, r)),
         fired: {},
-        snoozed: {},
         valueOverride: null,
+        snoozed: {},
         haptics: true,
         tapSound: false,
         fontScale: 1,
         dhikrProgress: {},
         customTasbih: null,
-        celebrateModal: false
+        celebrateModal: false,
+        location: null,      // {lat, lng} اختياري لحساب المواقيت
+        asrMadhab: 'shafi',  // shafi | hanafi
+        pinHash: null        // قفل محلي اختياري
       },
-      tasbih: { preset: 'subhan', count: 0, rounds: 0, totalToday: 0, totalAll: 0, lastDay: '' },
-      meta: { installDismissed: false, lastExportAt: '' },
+      tasbih: { preset: 'subhan', count: 0, rounds: 0, totalToday: 0, totalAll: 0, lastDay: '', counts: {}, day: todayKey(), dayCounts: {} },
+      quran: { page: 1, dayKey: todayKey(), dayStartPage: 1 },
+      meta: { installDismissed: false, lastExport: null, lastExportAt: '' },
       _undo: null,
       _journalQuery: ''
     };
@@ -144,8 +155,25 @@
       state.days = p.days && typeof p.days === 'object' ? p.days : {};
       const fallbackTas = d.tasbih;
       state.tasbih = Object.assign(fallbackTas, p.tasbih || {});
+      state.tasbih.counts = state.tasbih.counts && typeof state.tasbih.counts === 'object' ? state.tasbih.counts : {};
+      state.tasbih.dayCounts = state.tasbih.dayCounts && typeof state.tasbih.dayCounts === 'object' ? state.tasbih.dayCounts : {};
+      if (state.tasbih.day !== todayKey()) { state.tasbih.day = todayKey(); state.tasbih.dayCounts = {}; state.tasbih.totalToday = 0; }
+      state.quran = Object.assign({}, d.quran, p.quran && typeof p.quran === 'object' ? p.quran : {});
+      state.quran.page = clamp(Math.round(Number(state.quran.page) || 1), 1, 604);
+      state.quran.dayStartPage = clamp(Math.round(Number(state.quran.dayStartPage) || state.quran.page), 1, 604);
+      if (state.quran.dayKey !== todayKey()) { state.quran.dayKey = todayKey(); state.quran.dayStartPage = state.quran.page; }
+      if (state.settings.digits !== 'western' && state.settings.digits !== 'arabic') state.settings.digits = 'arabic';
+      if (state.settings.asrMadhab !== 'hanafi') state.settings.asrMadhab = 'shafi';
+      if (state.settings.pinHash && typeof state.settings.pinHash !== 'string') state.settings.pinHash = null;
+      if (!state.settings.dhikrProgress || typeof state.settings.dhikrProgress !== 'object') state.settings.dhikrProgress = {};
+      if (!state.settings.snoozed || typeof state.settings.snoozed !== 'object') state.settings.snoozed = {};
+      const loc = state.settings.location;
+      state.settings.location = loc && isFinite(Number(loc.lat)) && isFinite(Number(loc.lng)) && Math.abs(Number(loc.lat)) <= 90 && Math.abs(Number(loc.lng)) <= 180
+        ? { lat: Number(loc.lat), lng: Number(loc.lng) } : null;
       state.level = clamp(Number(state.level) || 0, 0, LEVEL_LAST);
       state.meta = Object.assign(d.meta, p.meta || {});
+      if (state.meta.lastExport && isNaN(parseKey(state.meta.lastExport))) state.meta.lastExport = null;
+      if (state.meta.lastExportAt && isNaN(Date.parse(state.meta.lastExportAt))) state.meta.lastExportAt = '';
       if (!state.profile.started || isNaN(parseKey(state.profile.started))) state.profile.started = todayKey();
       if (!state.levelStartedAt || isNaN(parseKey(state.levelStartedAt))) state.levelStartedAt = state.profile.started;
     } catch (e) {
@@ -176,9 +204,10 @@
     const k = key || todayKey();
     if (!state.days[k]) {
       state.days[k] = {
-        v: {}, level: state.level, note: '',
+        v: {}, level: state.level, note: '', light: false,
         tadabbur: { ayah: '', text: '' },
         muhasabah: { nima: '', istighfar: '', ghad: '' },
+        adhkar: {},
         score: 0, updated: 0
       };
     }
@@ -216,6 +245,13 @@
     return { score: total ? got / total : 0, done, tasks, missed, level: lvl };
   }
 
+  // يوم ناجح: تجاوز الحد المعتاد، أو يوم خفيف (سفر/مرض) بنسبة مخفّضة
+  function isSuccessDay(rec) {
+    if (!rec || !rec.updated) return false;
+    const s = Number(rec.score) || 0;
+    return s >= PROGRAM.dayThreshold || (rec.light && s >= 0.3);
+  }
+
   function calcStats() {
     const keys = Object.keys(state.days).filter(k => state.days[k] && state.days[k].updated).sort();
     const totalDays = keys.length;
@@ -228,7 +264,7 @@
       const end = parseKey(todayKey());
       for (let i = 0; i < 800 && cursor <= end; i++) {
         const rec = state.days[keyOf(cursor)];
-        if (rec && rec.updated && rec.score >= PROGRAM.dayThreshold) { run += 1; best = Math.max(best, run); }
+        if (isSuccessDay(state.days[keyOf(cursor)])) { run += 1; best = Math.max(best, run); }
         else run = 0;
         cursor.setDate(cursor.getDate() + 1);
       }
@@ -237,20 +273,23 @@
     let current = 0;
     let c = todayKey();
     const tod = state.days[c];
-    if (!(tod && tod.updated && tod.score >= PROGRAM.dayThreshold)) c = addDays(c, -1);
+    if (!isSuccessDay(tod)) c = addDays(c, -1);
     for (let i = 0; i < 500; i++) {
       const rec = state.days[c];
-      if (rec && rec.updated && rec.score >= PROGRAM.dayThreshold) { current += 1; c = addDays(c, -1); }
+      if (isSuccessDay(rec)) { current += 1; c = addDays(c, -1); }
       else break;
     }
 
-    let tracked30 = 0, success30 = 0;
-    for (let i = 0; i < 30; i++) {
+    let tracked30 = 0, success30 = 0, prevTracked = 0, prevSuccess = 0;
+    for (let i = 0; i < 60; i++) {
       const rec = state.days[addDays(todayKey(), -i)];
-      if (rec && rec.updated) { tracked30 += 1; if (rec.score >= PROGRAM.dayThreshold) success30 += 1; }
+      if (rec && rec.updated) {
+        if (i < 30) { tracked30 += 1; if (isSuccessDay(rec)) success30 += 1; }
+        else { prevTracked += 1; if (isSuccessDay(rec)) prevSuccess += 1; }
+      }
     }
 
-    return { totalDays, totalPages, best, bestStreak: best, current, currentStreak: current, tracked30, success30, rate30: tracked30 ? success30 / tracked30 : 0 };
+    return { totalDays, totalPages, best, bestStreak: best, current, currentStreak: current, tracked30, success30, rate30: tracked30 ? success30 / tracked30 : 0, prevRate30: prevTracked ? prevSuccess / prevTracked : 0 };
   }
 
   function promotionInfo() {
@@ -259,7 +298,7 @@
     let successes = 0;
     for (let i = 0; i < windowDays; i++) {
       const rec = state.days[addDays(todayKey(), -i)];
-      if (rec && rec.updated && rec.score >= PROGRAM.dayThreshold) successes += 1;
+      if (isSuccessDay(rec)) successes += 1;
     }
     const required = Math.ceil(windowDays * PROGRAM.successRatio);
     const eligible = activeDays >= PROGRAM.minLevelDays && successes >= required;
@@ -275,6 +314,27 @@
     if (ov && ov.week === weekIndex && VALUES.some(v => v.id === ov.id)) vid = ov.id;
     if (!vid) vid = lvl.values[weekIndex % lvl.values.length];
     return { value: VALUES.find(v => v.id === vid) || VALUES[0], weekIndex };
+  }
+
+  // التزام كل عمل على حدة خلال آخر ٣٠ يومًا مسجّلًا (لرصد أكثر عمل يُترَك)
+  function taskInsights() {
+    const map = {};
+    for (let i = 0; i < 30; i++) {
+      const rec = state.days[addDays(todayKey(), -i)];
+      if (!rec || !rec.updated) continue;
+      const lvl = LEVELS[clamp(typeof rec.level === 'number' ? rec.level : state.level, 0, LEVEL_LAST)];
+      taskListFor(lvl).forEach(t => {
+        const m = map[t.id] || (map[t.id] = { id: t.id, label: t.label, unit: t.unit || '', tracked: 0, done: 0, ratioSum: 0 });
+        const v = clamp(Number(rec.v && rec.v[t.id]) || 0, 0, targetOf(t));
+        m.tracked += 1;
+        m.ratioSum += v / targetOf(t);
+        if (v >= targetOf(t)) m.done += 1;
+        m.label = t.label;
+      });
+    }
+    const arr = Object.values(map).filter(m => m.tracked >= 3).map(m => Object.assign(m, { ratio: m.tracked ? m.ratioSum / m.tracked : 0 }));
+    arr.sort((a, b) => a.ratio - b.ratio);
+    return { weakest: arr.length ? arr[0] : null, strongest: arr.length ? arr[arr.length - 1] : null, list: arr };
   }
 
   /* ============================ الشريط العلوي ============================ */
@@ -432,7 +492,95 @@
         <span class="save-hint" data-save-hint="tad">${icon('check')} يُحفظ تلقائيًا</span>
         <span class="tiny muted">${esc(lvl.quranGoal)} · ${esc(lvl.tafsir)}</span>
       </div>
+      ${quranTrackerHTML()}
     </section>`;
+  }
+
+  function ensureQuranDay() {
+    if (state.quran.dayKey !== todayKey()) {
+      state.quran.dayKey = todayKey();
+      state.quran.dayStartPage = state.quran.page;
+    }
+  }
+
+  function quranTrackerHTML() {
+    ensureQuranDay();
+    const page = state.quran.page;
+    const readToday = Math.max(0, page - state.quran.dayStartPage);
+    const remain = Math.max(0, 604 - page);
+    return `<div class="quran-tracker">
+      <div class="qt-txt">موضع ختمتك: <b data-quran-page>الصفحة ${arNum(page)}</b> من ٦٠٤
+        <br><span data-quran-info>${remain ? `تبقّى ${arNum(remain)} صفحة لإتمام الختمة` : 'أتممتَ الختمة — تقبّل الله'}</span>${readToday ? ` · قرأتَ اليوم <b>${arNum(readToday)}</b>` : ''}</div>
+      <div class="stepper" style="margin-top:0">
+        <button type="button" class="step-btn" data-act="quran-page" data-delta="-1" aria-label="الصفحة السابقة">${icon('minus')}</button>
+        <button type="button" class="step-btn" data-act="quran-page" data-delta="1" aria-label="الصفحة التالية">${icon('plus')}</button>
+      </div>
+    </div>`;
+  }
+
+  /* ============================ المواقيت والمناسبات ============================ */
+  const PRAYER_NAMES = { fajr: 'الفجر', sunrise: 'الشروق', dhuhr: 'الظهر', asr: 'العصر', maghrib: 'المغرب', isha: 'العشاء' };
+
+  function prayerListFor(date) {
+    const loc = state.settings.location;
+    if (!loc || typeof prayerTimesFor !== 'function') return null;
+    const t = prayerTimesFor(date || new Date(), loc.lat, loc.lng, state.settings.asrMadhab === 'hanafi' ? 2 : 1);
+    return Object.keys(PRAYER_NAMES).map(id => ({ id, name: PRAYER_NAMES[id], date: t[id] }));
+  }
+
+  function fmtClock(d) { return pad(d.getHours()) + ':' + pad(d.getMinutes()); }
+
+  function nextPrayer() {
+    const list = prayerListFor(new Date());
+    if (!list) return null;
+    const now = new Date();
+    const today = list.find(p => p.date > now);
+    if (today) return today;
+    const tomorrow = prayerListFor(new Date(now.getTime() + 86400000));
+    return tomorrow ? tomorrow[0] : null;
+  }
+
+  function prayerCardHTML() {
+    const list = prayerListFor(new Date());
+    if (!list) {
+      return `<section class="card section prayer-card">
+        <span class="eyebrow">${icon('clock')} مواقيت الصلاة</span>
+        <p class="small muted mt-8" style="line-height:2">حدّد موقعك لحساب مواقيت الصلاة بدقة والعدّ التنازلي للصلاة القادمة — الحساب كلّه على جهازك دون اتصال.</p>
+        <button type="button" class="btn btn-sm btn-gold mt-12" data-go="settings">${icon('mosque')} حدّد الموقع من الإعدادات</button>
+      </section>`;
+    }
+    const next = nextPrayer();
+    const cells = list.map(p => `<div class="prayer-cell ${next && p.id === next.id ? 'next' : ''}"><span>${esc(p.name)}</span><b>${arNum(fmtClock(p.date))}</b></div>`).join('');
+    return `<section class="card section prayer-card" style="margin-top:14px">
+      <span class="eyebrow">${icon('mosque')} مواقيت اليوم</span>
+      ${next ? `<div class="prayer-countdown">${icon('clock')}<span>الصلاة القادمة: <b>${esc(next.name)}</b> الساعة <b>${arNum(fmtClock(next.date))}</b></span><span id="nextPrayerCountdown" data-next="${esc(next.name)}|${next.date.getTime()}"></span></div>` : ''}
+      <div class="prayer-grid">${cells}</div>
+      <p class="tiny muted mt-8">مواقيت تقريبية محسوبة محليًا — راعِ التقاويم الرسمية لمدينتك عند الاختلاف.</p>
+    </section>`;
+  }
+
+  function updatePrayerCountdown() {
+    const el = document.getElementById('nextPrayerCountdown');
+    if (!el) return;
+    const parts = String(el.getAttribute('data-next') || '').split('|');
+    const when = Number(parts[1]);
+    if (!when) return;
+    const diffMs = when - Date.now();
+    if (diffMs <= 0) { if (currentView === 'today') renderToday(); return; }
+    const mins = Math.floor(diffMs / 60000);
+    const h = Math.floor(mins / 60), m = mins % 60;
+    el.textContent = h > 0 ? `بعد ${arNum(h)} ساعة و${arNum(m)} دقيقة` : `بعد ${arNum(m)} دقيقة`;
+  }
+
+  function occasionBanner() {
+    const parts = [];
+    const d = new Date();
+    if (d.getDay() === 5) parts.push('<b>جمعة مباركة.</b> من أعمال هذا اليوم: سورة الكهف، وكثرة الصلاة على النبي ﷺ، وذكر الله.');
+    try {
+      const month = new Intl.DateTimeFormat('en-u-ca-islamic', { month: 'long' }).format(d);
+      if (/Ramadan|رمضان/i.test(month)) parts.push('<b>رمضان كريم.</b> اجعل لقيام الليل وتلاوة القرآن نصيبًا أكبر في هذا الشهر الفضيل.');
+    } catch (e) { /* التقويم الهجري غير متاح */ }
+    return parts.length ? `<div class="occasion-banner">${icon('sparkle')}<p>${parts.join('<br>')}</p></div>` : '';
   }
 
   function renderToday() {
@@ -467,6 +615,7 @@
               <span>أنجزتَ <b>${arNum(c.done)}</b> من ${arNum(c.tasks)} عملًا</span>
               ${status}
             </div>
+            <button type="button" class="light-chip ${rec && rec.light ? 'on' : ''} mt-8" data-act="toggle-light" aria-pressed="${rec && rec.light ? 'true' : 'false'}">${icon('heart')} يوم خفيف (سفر / مرض)</button>
           </div>
           ${ringBlock(p, 'إنجاز اليوم')}
         </div>
@@ -474,6 +623,8 @@
         ${dotsRow()}
       </section>
 
+      ${occasionBanner()}
+      ${prayerCardHTML()}
       ${valueCard()}
 
       <div class="section">
@@ -508,6 +659,7 @@
       <p class="center tiny muted" style="margin-top:18px;line-height:2">﴿ وَأَن لَّيْسَ لِلْإِنسَانِ إِلَّا مَا سَعَىٰ ﴾</p>
     `;
     updateHeader();
+    updatePrayerCountdown();
   }
 
   function updateTodayUI() {
@@ -566,6 +718,8 @@
     updateHeader();
   }
 
+  let editingKey = null; // يوم يُحرَّر من نافذة «عرض اليوم»
+
   function pushUndo(label) {
     const rec = todayRec();
     if (!rec) { state._undo = null; return; }
@@ -606,33 +760,34 @@
     });
   }
 
-  function setTask(id, val) {
-    pushUndo();
-    const rec = ensureDay();
+  function setTask(id, val, key) {
+    const k = key || editingKey || todayKey();
+    if (k === todayKey()) pushUndo();
+    const rec = ensureDay(k);
     rec.v[id] = Number(val) || 0;
     markDirty(rec);
-    updateTodayUI();
-    maybeCelebrate(rec);
-    const hint = $('#todaySaved');
-    if (hint) { hint.classList.add('saved'); hint.innerHTML = icon('check') + ' حُفظ'; }
+    if (k === todayKey()) {
+      updateTodayUI();
+      maybeCelebrate(rec);
+      const hint = $('#todaySaved');
+      if (hint) { hint.classList.add('saved'); hint.innerHTML = icon('check') + ' حُفظ'; }
+    }
+    if (editingKey) refreshDayModal();
   }
 
-  function stepTask(id, delta) {
-    const lvl = level();
+  function stepTask(id, delta, key) {
+    const k = key || editingKey || todayKey();
+    const rec = ensureDay(k);
+    const lvl = LEVELS[clamp(typeof rec.level === 'number' ? rec.level : state.level, 0, LEVEL_LAST)];
     const t = taskListFor(lvl).find(x => x.id === id);
     if (!t) return;
     const tgt = targetOf(t);
-    const rec = ensureDay();
     const cur = clamp(Number(rec.v[id] || 0), 0, tgt);
     const next = clamp(cur + (Number(delta) || 0), 0, tgt);
     if (next === cur) return;
-    pushUndo();
-    rec.v[id] = next;
-    markDirty(rec);
-    updateTodayUI();
+    setTask(id, next, k);
     buzz(next >= tgt ? [12, 40, 12] : 6);
     tapSound();
-    maybeCelebrate(rec);
   }
 
   function maybeCelebrate(rec) {
@@ -678,24 +833,33 @@
     toast('نُسخت أعمال أمس. عدّل ما يحتاج.', { type: 'good', icon: 'refresh' });
   }
 
-  function toggleTask(id) {
-    const lvl = level();
+  function toggleTask(id, key) {
+    const k = key || editingKey || todayKey();
+    const rec = ensureDay(k);
+    const lvl = LEVELS[clamp(typeof rec.level === 'number' ? rec.level : state.level, 0, LEVEL_LAST)];
     const t = taskListFor(lvl).find(x => x.id === id);
     if (!t) return;
     const tgt = targetOf(t);
-    const rec = ensureDay();
     const cur = Number(rec.v[id] || 0);
-    pushUndo();
+    if (k === todayKey()) pushUndo();
     rec.v[id] = cur >= tgt ? 0 : tgt;
     markDirty(rec);
-    updateTodayUI();
+    if (k === todayKey()) updateTodayUI();
+    if (editingKey) refreshDayModal();
     buzz(rec.v[id] ? 10 : 6);
     maybeCelebrate(rec);
   }
 
+  function toggleLight() {
+    const rec = ensureDay();
+    rec.light = !rec.light;
+    markDirty(rec);
+    renderToday();
+    toast(rec.light ? 'يوم خفيف: عُدَّت النسبة ≥ ٣٠٪ نجاحًا اليوم. أعانك الله.' : 'عادت نسبة النجاح المعتادة (٦٠٪).', { icon: 'heart', title: rec.light ? 'يوم خفيف' : 'يوم عادي' });
+  }
+
   function todayComplete() {
-    const rec = todayRec();
-    return rec && rec.updated && rec.score >= PROGRAM.dayThreshold;
+    return isSuccessDay(todayRec());
   }
 
   /* ============================ عرض: المسار ============================ */
@@ -857,11 +1021,54 @@
     </section>`;
   }
 
+  function dhikrTarget(item) {
+    const c = String((item && item.count) || '');
+    if (/مئة|مائة|١٠٠|100/.test(c)) return 100;
+    if (/ثلاث/.test(c)) return 3;
+    return 1;
+  }
+
+  function tapDhikr(groupId, idx, btn) {
+    const group = ADHKAR.find(a => a.id === groupId);
+    if (!group) return;
+    const item = group.items[Number(idx)];
+    if (!item) return;
+    const tgt = dhikrTarget(item);
+    const rec = ensureDay();
+    if (!rec.adhkar || typeof rec.adhkar !== 'object') rec.adhkar = {};
+    if (!rec.adhkar[groupId] || typeof rec.adhkar[groupId] !== 'object') rec.adhkar[groupId] = {};
+    const cur = clamp(Number(rec.adhkar[groupId][idx]) || 0, 0, tgt);
+    const next = cur >= tgt ? 0 : cur + 1;
+    rec.adhkar[groupId][idx] = next;
+    // إتمام المجموعة يعلّم مهمة اليوم المقابلة (صباح/مساء)
+    const taskId = groupId === 'sabah' ? 'sabah' : groupId === 'masa' ? 'masa' : null;
+    const allDone = group.items.every((it, i) => Number(rec.adhkar[groupId][i] || 0) >= dhikrTarget(it));
+    if (taskId && allDone && taskListFor(level()).some(t => t.id === taskId)) rec.v[taskId] = 1;
+    markDirty(rec);
+    buzz(next >= tgt ? [12, 40, 12] : 7);
+    if (btn) {
+      const done = next >= tgt;
+      btn.classList.toggle('is-done', done);
+      btn.setAttribute('aria-pressed', String(done));
+      const cnt = $('[data-dhikr-count]', btn);
+      if (cnt) cnt.innerHTML = done ? icon('check') + ' تمّ' : `${arNum(next)} / ${arNum(tgt)} · ${esc(item.count)}`;
+    }
+    const prog = document.querySelector(`[data-dhikr-progress="${groupId}"]`);
+    if (prog) {
+      const doneN = group.items.filter((it, i) => Number(rec.adhkar[groupId][i] || 0) >= dhikrTarget(it)).length;
+      prog.textContent = `${arNum(doneN)}/${arNum(group.items.length)}`;
+    }
+    if (taskId && allDone) toast('تمّت مجموعة الأذكار، وعُلّمت في أعمال اليوم.', { type: 'good', icon: 'check', title: group.title });
+    updateTodayUI();
+    updateHeader();
+  }
+
   function renderWird() {
     const dua = DUAS[dayOfYear(new Date()) % DUAS.length];
-    const prog = state.settings.dhikrProgress || {};
     const hourNow = new Date().getHours();
     const suggested = hourNow >= 5 && hourNow < 12 ? 'sabah' : hourNow >= 16 && hourNow < 21 ? 'masa' : 'nawm';
+    const rec = todayRec() || {};
+    const adh = rec.adhkar && typeof rec.adhkar === 'object' ? rec.adhkar : {};
     $('#view-wird').innerHTML = `
       <div class="date-line"><span class="date-main">وردك اليومي</span><span class="date-greg">﴿ وَاذْكُر رَّبَّكَ كَثِيرًا ﴾</span></div>
       ${tasbihCard()}
@@ -875,31 +1082,29 @@
       ${(() => {
         const a = ADHKAR.find(x => x.id === suggested);
         if (!a) return '';
-        return `<section class="card section suggest-card"><span class="eyebrow">${icon('sun')} مقترح الآن</span><p class="small" style="margin-top:8px;line-height:2">وقت <b>${esc(a.title)}</b> — ${esc(a.time)}. ${arNum((prog[a.id] || []).length)} من ${arNum(a.items.length)} أذكار أُنجزت.</p><button type="button" class="chip-btn" data-act="open-dhikr" data-group="${a.id}">${icon('arrow')} افتح أذكار ${esc(a.title)}</button></section>`;
+        return `<section class="card section suggest-card"><span class="eyebrow">${icon('sun')} مقترح الآن</span><p class="small" style="margin-top:8px;line-height:2">وقت <b>${esc(a.title)}</b> — ${esc(a.time)}. ${arNum(a.items.filter((it, idx) => Number(adh[a.id] && adh[a.id][idx]) >= dhikrTarget(it)).length)} من ${arNum(a.items.length)} أذكار أُنجزت.</p><button type="button" class="chip-btn" data-act="open-dhikr" data-group="${a.id}">${icon('arrow')} افتح أذكار ${esc(a.title)}</button></section>`;
       })()}
 
       <div class="section">
-        <div class="section-head"><h2 class="section-title">الأذكار</h2><span class="section-sub">من صحيح السنة</span></div>
+        <div class="section-head"><h2 class="section-title">الأذكار</h2><span class="section-sub">اضغط كل ذكر لإتمام عدّه</span></div>
         ${ADHKAR.map(a => {
-          const doneIdx = prog[a.id] || [];
-          const doneCount = (prog[a.id] || []).length;
+          const doneN = a.items.filter((it, idx) => Number(adh[a.id] && adh[a.id][idx]) >= dhikrTarget(it)).length;
           return `<details class="acc">
           <summary>
             <span class="acc-ico">${icon(a.icon)}</span>
-            <span class="acc-titles"><b>${esc(a.title)}</b><span>${esc(a.time)} · ${arNum(a.items.length)} أذكار</span></span>
-            <span class="acc-prog" data-dhikr-prog="${a.id}">${arNum(doneCount)}/${arNum(a.items.length)}</span>
+            <span class="acc-titles"><b>${esc(a.title)}</b><span>${esc(a.time)} · <span data-dhikr-progress="${a.id}">${arNum(doneN)}/${arNum(a.items.length)}</span> أذكار تمّت</span></span>
             <span class="acc-arrow">${icon('chevron')}</span>
           </summary>
           <div class="acc-body">
             <div class="acc-actions"><button type="button" class="chip-btn" data-act="dhikr-reset" data-group="${a.id}">${icon('refresh')} تصفير تقدّمي</button></div>
             ${a.items.map((it, idx) => {
-              const isDone = doneIdx.includes(idx);
-              return `<div class="dhikr ${isDone ? 'is-done' : ''}" data-dhikr-group="${a.id}" data-dhikr-index="${idx}">
+              const tgt = dhikrTarget(it);
+              const cur = clamp(Number(adh[a.id] && adh[a.id][idx]) || 0, 0, tgt);
+              const done = cur >= tgt;
+              return `<button type="button" class="dhikr ${done ? 'is-done' : ''}" data-act="dhikr-tap" data-group="${a.id}" data-idx="${idx}" aria-pressed="${done}" aria-label="${done ? 'تمّ. اضغط للإعادة' : 'اضغط للعدّ'}">
               <div class="dhikr-text">${esc(it.text)}</div>
-              <div class="dhikr-meta"><span class="dhikr-count">${esc(it.count)}</span>${it.note ? `<span class="dhikr-note">${esc(it.note)}</span>` : ''}
-                <button type="button" class="step-btn dhikr-check" data-act="dhikr-done" data-group="${a.id}" data-index="${idx}" aria-pressed="${isDone}" aria-label="${isDone ? 'تمّ — اضغط للإلغاء' : 'علّم تم'}">${icon('check')}</button>
-              </div>
-            </div>`;
+              <div class="dhikr-meta"><span class="dhikr-count" data-dhikr-count>${done ? icon('check') + ' تمّ' : `${arNum(cur)} / ${arNum(tgt)} · ${esc(it.count)}`}</span>${it.note ? `<span class="dhikr-note">${esc(it.note)}</span>` : ''}</div>
+            </button>`;
             }).join('')}
           </div>
         </details>`;
@@ -932,6 +1137,7 @@
     if (statsEl) statsEl.innerHTML = `<span>جولة: ${arNum(Number(state.tasbih.rounds) || 0)}</span><span>اليوم: ${arNum(Number(state.tasbih.totalToday) || 0)}</span><span>الكل: ${arNum(Number(state.tasbih.totalAll) || 0)}</span>`;
     const tap = $('#view-wird .tasbih-tap');
     if (tap) {
+      tap.setAttribute('aria-label', `سبّح — ${p.phrase} — ${arNum(count)} من ${arNum(p.target)}`);
       tap.classList.remove('bump');
       void tap.offsetWidth;
       tap.classList.add('bump');
@@ -969,6 +1175,9 @@
     if (!group) return;
     if (!state.settings.dhikrProgress) state.settings.dhikrProgress = {};
     state.settings.dhikrProgress[group] = [];
+    const rec = ensureDay();
+    if (rec.adhkar && typeof rec.adhkar === 'object') rec.adhkar[group] = {};
+    markDirty(rec);
     save();
     renderWird();
     toast('تمّ تصفير تقدّم هذا الباب.', { icon: 'refresh' });
@@ -977,7 +1186,7 @@
   function openDhikr(group) {
     const a = ADHKAR.find(x => x.id === group);
     if (!a) return;
-    const d = $(`[data-dhikr-group="${group}"]`);
+    const d = $(`[data-dhikr-group="${group}"]`) || $(`[data-act="dhikr-tap"][data-group="${group}"]`);
     if (d) {
       const det = d.closest('details');
       if (det) det.open = true;
@@ -1033,7 +1242,19 @@
     const title = rec && rec.updated
       ? `${gregorianDate(parseKey(key))} — ${pct(rec.score)}٪`
       : gregorianDate(parseKey(key));
-    return `<button type="button" class="hm-cell ${cls} ${key === todayK ? 'today' : ''}" data-act="hm-day" data-day="${key}" title="${esc(title)}" aria-label="${esc(title)}"></button>`;
+    return `<button type="button" class="hm-cell ${cls} ${key === todayK ? 'today' : ''}" data-act="open-day" data-day="${key}" title="${esc(title)}" aria-label="${esc(title)} — عرض اليوم وتعديله"></button>`;
+  }
+
+  function insightsHTML() {
+    const ins = taskInsights();
+    if (!ins.weakest) return '';
+    const row = (m, label, ico, cls) => m ? `<div class="insight-row"><span class="ins-ico ${cls || ''}">${icon(ico)}</span><div><b>${label}: ${esc(m.label)}</b><span>أُنجز ${arNum(m.done)} من ${arNum(m.tracked)} يومًا مسجّلًا${m.unit ? ' · الوحدة: ' + esc(m.unit) : ''}</span></div><span class="ins-pct">${pct(m.ratio)}٪</span></div>` : '';
+    return `<section class="card section">
+      <span class="eyebrow">${icon('sparkle')} رؤى آخر ٣٠ يومًا</span>
+      ${row(ins.strongest, 'أقوى أعمالك', 'star', '')}
+      ${row(ins.weakest, 'أكثر عمل تتركه', 'info', 'down')}
+      <p class="tiny muted mt-8">ركّز هذا الأسبوع على العمل الأضعف بخطوة صغيرة واحدة، دون إهمال الفرائض.</p>
+    </section>`;
   }
 
   function renderJournal() {
@@ -1080,10 +1301,11 @@
 
       <div class="stats-grid">
         <div class="stat"><b>${arNum(stats.totalDays)}<small> يوم</small></b><span>أيام المحاسبة</span></div>
-        <div class="stat"><b>${pct(stats.rate30)}<small>٪</small></b><span>نجاح آخر ٣٠ يومًا</span></div>
+        <div class="stat"><b>${pct(stats.rate30)}<small>٪</small></b><span>نجاح آخر ٣٠ يومًا${stats.prevRate30 ? ` (السابق ${pct(stats.prevRate30)}٪)` : ''}</span></div>
         <div class="stat"><b>${arNum(stats.best)}<small> يوم</small></b><span>أطول سلسلة</span></div>
         <div class="stat"><b>${arNum(stats.totalPages)}<small> صفحة</small></b><span>ورد القرآن</span></div>
       </div>
+      ${insightsHTML()}
 
       <section class="card section">
         <div class="row-between" style="margin-bottom:12px">
@@ -1133,6 +1355,7 @@
                 <span class="entry-date">${esc(weekdayName(parseKey(k)))} ${esc(hijriDate(parseKey(k)))}</span>
                 <span class="entry-score">${pct(r.score || 0)}٪ · المستوى ${arNum((r.level || 0) + 1)}</span>
               </div>
+              <button type="button" class="chip-btn mb-8" data-act="open-day" data-day="${k}">${icon('edit')} عرض اليوم وتعديل أعماله</button>
               ${mm.nima ? `<p class="entry-line"><b>نعمة:</b> ${esc(mm.nima)}</p>` : ''}
               ${mm.istighfar ? `<p class="entry-line"><b>استغفار:</b> ${esc(mm.istighfar)}</p>` : ''}
               ${mm.ghad ? `<p class="entry-line"><b>غدًا:</b> ${esc(mm.ghad)}</p>` : ''}
@@ -1224,9 +1447,119 @@
   }
 
   /* ============================ عرض: الإعدادات ============================ */
-  function notifyPermission() {
-    if (!('Notification' in window)) return 'unsupported';
-    return Notification.permission;
+  function backupStatusHTML() {
+    const last = state.meta && state.meta.lastExport;
+    if (!last) return `<p class="tiny mt-8" style="color:var(--gold-hi)">لم تُصدّر نسخة احتياطية بعد. يُنصح بتصدير أول نسخة الآن.</p>`;
+    const age = diffDays(todayKey(), last);
+    if (age > 30) return `<p class="tiny mt-8" style="color:var(--gold-hi)">آخر نسخة احتياطية قبل ${arNum(age)} يومًا (${esc(gregorianDate(parseKey(last)))}). جدّدها من فضلك.</p>`;
+    return `<p class="tiny muted mt-8">آخر نسخة احتياطية: ${esc(gregorianDate(parseKey(last)))}</p>`;
+  }
+
+  function useMyLocation() {
+    if (!('geolocation' in navigator)) { toast('المتصفح لا يدعم تحديد الموقع هنا.', { type: 'bad', title: 'تعذّر' }); return; }
+    toast('جارٍ تحديد موقعك على جهازك…', { icon: 'mosque' });
+    navigator.geolocation.getCurrentPosition(pos => {
+      state.settings.location = { lat: Number(pos.coords.latitude.toFixed(4)), lng: Number(pos.coords.longitude.toFixed(4)) };
+      save();
+      renderView('settings');
+      toast('حُفظ موقعك محليًا. تظهر المواقيت الآن في صفحة اليوم.', { type: 'good', title: 'تمّ', icon: 'mosque' });
+    }, () => toast('لم يُسمح بتحديد الموقع. يمكنك إبقاء التذكيرات اليدوية كما هي.', { type: 'bad', title: 'تعذّر' }), { timeout: 12000, maximumAge: 600000 });
+  }
+
+  function syncPrayerReminders() {
+    const list = prayerListFor(new Date());
+    if (!list) return;
+    const byId = { fajr: 'fajr', dhuhr: 'dhuhr', asr: 'asr', maghrib: 'maghrib', isha: 'isha' };
+    let changed = 0;
+    list.forEach(p => {
+      if (!byId[p.id]) return;
+      const r = state.settings.reminders.find(x => x.id === byId[p.id]);
+      if (r) { r.time = fmtClock(p.date); changed += 1; }
+    });
+    save();
+    renderView('settings');
+    toast(changed ? `تمت مزامنة أوقات ${arNum(changed)} تذكيرات صلاة مع مواقيت اليوم.` : 'لم توجد تذكيرات صلوات لمزامنتها.', { type: 'good', icon: 'bell', title: 'تمّ' });
+  }
+
+  /* ---------- القفل المحلي ---------- */
+  function hashPin(pin) {
+    let h = 0x811c9dc5;
+    const s = 'waqfa::' + String(pin);
+    for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+    return 'fnv:' + h.toString(16);
+  }
+
+  function isPinLocked() {
+    if (!state.settings.pinHash) return false;
+    try { return sessionStorage.getItem('waqfa.unlocked') !== '1'; } catch (e) { return true; }
+  }
+
+  function setUnlocked(v) {
+    try { if (v) sessionStorage.setItem('waqfa.unlocked', '1'); else sessionStorage.removeItem('waqfa.unlocked'); } catch (e) { /* تجاهل */ }
+  }
+
+  function renderLock() {
+    const onb = $('#onboarding');
+    onb.hidden = false;
+    $('#app').setAttribute('aria-hidden', 'true');
+    onb.innerHTML = `<div class="lock-inner">
+      <div class="ob-mark">${icon('lock')}</div>
+      <h1 class="ob-title" style="font-size:32px">وَقْفَة</h1>
+      <p class="ob-body">التطبيق مقفل. أدخل الرقم السري للمتابعة.<br><span class="tiny">بياناتك لم تغادر جهازك.</span></p>
+      <div class="ob-field">
+        <label class="label" for="lockPin">الرقم السري</label>
+        <input class="input lock-pin" id="lockPin" type="password" inputmode="numeric" autocomplete="off" maxlength="6" placeholder="••••" />
+      </div>
+      <div class="ob-actions"><button type="button" class="btn btn-gold btn-block" data-act="unlock">${icon('lock')} فتح</button></div>
+      <p class="ob-note">نسيت الرقم؟ أعد فتح المتصفح من وضع التصفح الخاص أو امسح بيانات الموقع لبدء جديد — تُفقد البيانات المحلية حينها.</p>
+    </div>`;
+    setTimeout(() => { const el = $('#lockPin'); if (el) el.focus({ preventScroll: true }); }, 60);
+  }
+
+  function lockNow() {
+    if (!state.settings.pinHash) return;
+    setUnlocked(false);
+    renderLock();
+  }
+
+  function tryUnlock() {
+    const el = $('#lockPin');
+    const pin = el ? el.value.trim() : '';
+    if (state.settings.pinHash && hashPin(pin) === state.settings.pinHash) {
+      setUnlocked(true);
+      $('#onboarding').hidden = true;
+      $('#app').removeAttribute('aria-hidden');
+      buzz([12, 50, 12]);
+      if (!window.__waqfaStarted) startApp();
+      else { renderView(currentView); updateHeader(); }
+      toast('مرحبًا بعودتك. تقبّل الله منك.', { type: 'good', icon: 'sparkle' });
+    } else {
+      buzz([40, 60, 40]);
+      toast('الرقم غير صحيح. حاول مرة أخرى.', { type: 'bad', icon: 'lock', title: 'تعذّر الفتح' });
+      if (el) { el.value = ''; el.focus({ preventScroll: true }); }
+    }
+  }
+
+  function pinSetModal() {
+    openModal({
+      title: state.settings.pinHash ? 'تغيير الرقم السري' : 'تعيين رقم سري',
+      sub: 'من ٤ إلى ٦ أرقام. يُطلب عند فتح التطبيق وبعد إغلاقه أكثر من دقيقة.',
+      body: `<label class="label" for="pinNew">الرقم السري الجديد</label><input class="input lock-pin" id="pinNew" type="password" inputmode="numeric" autocomplete="new-password" maxlength="6" placeholder="••••" />`,
+      actions: [
+        { label: 'إلغاء', ghost: true },
+        { label: 'حفظ', gold: true, fn: () => {
+          const el = document.getElementById('pinNew');
+          const pin = el ? el.value.trim() : '';
+          if (!/^\d{4,6}$/.test(pin)) { toast('يجب أن يكون الرقم من ٤ إلى ٦ أرقام.', { type: 'bad', title: 'تنبيه' }); return false; }
+          state.settings.pinHash = hashPin(pin);
+          setUnlocked(true);
+          save();
+          renderView('settings');
+          toast('فُعّل القفل المحلي.', { type: 'good', icon: 'lock', title: 'تمّ' });
+        } }
+      ]
+    });
+    setTimeout(() => { const el = document.getElementById('pinNew'); if (el) el.focus({ preventScroll: true }); }, 80);
   }
 
   function renderSettings() {
@@ -1268,6 +1601,23 @@
           <div class="setting-txt"><b>صوت النقرة</b><span>طقطقة خفيفة عند العدّ والتسبيح.</span></div>
           <label class="switch"><input type="checkbox" data-comfort="tapSound" ${state.settings.tapSound ? 'checked' : ''} aria-label="صوت النقرة" /><span class="track"></span></label>
         </div>
+        <span class="label mt-12">الأرقام</span>
+        <div class="seg">
+          <button type="button" class="${state.settings.digits !== 'western' ? 'on' : ''}" data-act="digits-set" data-digits="arabic">عربية ٠١٢</button>
+          <button type="button" class="${state.settings.digits === 'western' ? 'on' : ''}" data-act="digits-set" data-digits="western">غربية 012</button>
+        </div>
+      </section>
+
+      <section class="card section">
+        <span class="eyebrow">${icon('mosque')} مواقيت الصلاة</span>
+        <p class="tiny muted" style="margin-top:6px;line-height:1.9">تُحسب المواقيت محليًا من موقعك دون إرساله إلى أي خادم، وتظهر في صفحة اليوم مع العدّ التنازلي.</p>
+        ${state.settings.location ? `<div class="row-between mt-8"><span class="tiny muted">الموقع: خط ${arNum(state.settings.location.lat.toFixed(2))}° · طول ${arNum(state.settings.location.lng.toFixed(2))}°</span><button type="button" class="chip-btn" data-act="clear-location">مسح</button></div>` : `<button type="button" class="btn btn-sm btn-gold mt-12" data-act="use-location">${icon('mosque')} استخدام موقعي الحالي</button>`}
+        <span class="label mt-12">حساب العصر</span>
+        <div class="seg">
+          <button type="button" class="${state.settings.asrMadhab !== 'hanafi' ? 'on' : ''}" data-act="asr-set" data-madhab="shafi">شافعي</button>
+          <button type="button" class="${state.settings.asrMadhab === 'hanafi' ? 'on' : ''}" data-act="asr-set" data-madhab="hanafi">حنفي</button>
+        </div>
+        ${state.settings.location ? `<button type="button" class="btn btn-sm btn-ghost btn-block mt-12" data-act="sync-prayer-reminders">${icon('bell')} مزامنة أوقات تذكيرات الصلوات مع المواقيت</button>` : ''}
       </section>
 
       <section class="card section">
@@ -1299,8 +1649,21 @@
       </section>
 
       <section class="card section">
+        <span class="eyebrow">${icon('lock')} الخصوصية والقفل</span>
+        <p class="tiny muted" style="margin-top:6px;line-height:1.9">قفل محلي اختياري يمنع فتح التطبيق دون رقمك. يُطلب من جديد بعد إغلاق التطبيق أكثر من دقيقة.</p>
+        <div class="row-between mt-8">
+          <span class="tiny muted">${state.settings.pinHash ? 'القفل مفعّل' : 'القفل غير مفعّل'}</span>
+          <span>
+            <button type="button" class="chip-btn" data-act="pin-set">${state.settings.pinHash ? 'تغيير الرقم' : 'تعيين رقم'}</button>
+            ${state.settings.pinHash ? `<button type="button" class="chip-btn" data-act="pin-clear">إلغاء القفل</button>` : ''}
+          </span>
+        </div>
+      </section>
+
+      <section class="card section">
         <span class="eyebrow">${icon('shield')} بياناتك</span>
         <p class="tiny muted" style="margin-top:6px;line-height:1.9">كل شيء محفوظ في هذا الجهاز فقط، دون حساب أو خادم. صدّر نسخة احتياطية بين الحين والحين.</p>
+        ${backupStatusHTML()}
         <div class="btn-row mt-12">
           <button type="button" class="btn btn-sm" data-act="export">${icon('download')} تصدير نسخة</button>
           <button type="button" class="btn btn-sm btn-ghost" data-act="export-csv">${icon('download')} CSV</button>
@@ -1433,24 +1796,74 @@
     }, 6500);
   }
 
+  /* ============================ عرض يوم سابق ============================ */
+  function dayTasksHTML(key) {
+    const rec = ensureDay(key);
+    const lvl = LEVELS[clamp(typeof rec.level === 'number' ? rec.level : state.level, 0, LEVEL_LAST)];
+    const notes = [];
+    if (rec.note) notes.push(`<p class="entry-line"><b>خاطرة:</b> ${esc(rec.note)}</p>`);
+    const tad = rec.tadabbur || {};
+    if (tad.ayah || tad.text) notes.push(`<p class="entry-line"><b>تدبّر:</b> ${esc(tad.ayah || '')}${tad.text ? ' — ' + esc(tad.text) : ''}</p>`);
+    const mm = rec.muhasabah || {};
+    if (mm.nima) notes.push(`<p class="entry-line"><b>نعمة:</b> ${esc(mm.nima)}</p>`);
+    if (mm.istighfar) notes.push(`<p class="entry-line"><b>استغفر:</b> ${esc(mm.istighfar)}</p>`);
+    if (mm.ghad) notes.push(`<p class="entry-line"><b>غدًا:</b> ${esc(mm.ghad)}</p>`);
+    return `<p class="small muted" style="line-height:1.9">${esc(weekdayName(parseKey(key)))} · ${esc(gregorianDate(parseKey(key)))} · المستوى ${arNum(lvl.id)} — ${esc(lvl.name)}${rec.light ? ' · يوم خفيف' : ''}<br>عدّل أعمال هذا اليوم إن أخطأتَ في تسجيلها.</p>
+      <div data-day-tasks class="mt-12">${lvl.groups.map(g => groupCard(g, rec)).join('')}</div>
+      ${notes.length ? `<div class="divider"></div>${notes.join('')}` : ''}`;
+  }
+
+  function refreshDayModal() {
+    if (!editingKey || !activeModal) return;
+    const box = activeModal.querySelector('[data-day-tasks]');
+    if (box) {
+      const rec = ensureDay(editingKey);
+      const lvl = LEVELS[clamp(typeof rec.level === 'number' ? rec.level : state.level, 0, LEVEL_LAST)];
+      box.innerHTML = lvl.groups.map(g => groupCard(g, rec)).join('');
+    }
+  }
+
+  function openDayModal(key) {
+    if (!key || key > todayKey()) return;
+    editingKey = key;
+    openModal({
+      title: key === todayKey() ? 'يومك اليوم' : 'عرض اليوم',
+      sub: gregorianDate(parseKey(key)) + ' · ' + hijriDate(parseKey(key)),
+      body: dayTasksHTML(key),
+      actions: [{ label: 'تمّ', gold: true }]
+    });
+  }
+
   /* ============================ النوافذ ============================ */
   let activeModal = null;
+  let lastFocus = null;
 
   function closeModal() {
     if (!activeModal) return;
     const el = activeModal;
     activeModal = null;
+    editingKey = null;
     el.remove();
     document.body.style.overflow = '';
     document.removeEventListener('keydown', modalKeyHandler);
+    if (lastFocus && lastFocus.isConnected) { try { lastFocus.focus({ preventScroll: true }); } catch (e) { /* تجاهل */ } }
+    lastFocus = null;
   }
 
   function modalKeyHandler(e) {
     if (e.key === 'Escape') closeModal();
+    if (e.key === 'Tab' && activeModal) {
+      const focusable = Array.from(activeModal.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')).filter(el => el.offsetParent !== null || el === document.activeElement);
+      if (!focusable.length) return;
+      const first = focusable[0], last = focusable[focusable.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus({ preventScroll: true }); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus({ preventScroll: true }); }
+    }
   }
 
   function openModal(opts) {
     closeModal();
+    lastFocus = document.activeElement;
     const veil = document.createElement('div');
     veil.className = 'modal-veil';
     veil.innerHTML = `<div class="modal" role="dialog" aria-modal="true" aria-label="${esc(opts.title || '')}">
@@ -1726,6 +2139,9 @@
   /* ============================ بيانات ============================ */
   function exportData() {
     try {
+      if (!state.meta || typeof state.meta !== 'object') state.meta = {};
+      state.meta.lastExport = todayKey();
+      save();
       const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -1800,6 +2216,18 @@
             merged.profile = Object.assign(d.profile, data.profile || {});
             merged.settings = Object.assign(d.settings, data.settings || {});
             merged.settings.reminders = sanitizeReminders(merged.settings.reminders);
+            if (merged.settings.digits !== 'western' && merged.settings.digits !== 'arabic') merged.settings.digits = 'arabic';
+            if (merged.settings.asrMadhab !== 'hanafi') merged.settings.asrMadhab = 'shafi';
+            if (merged.settings.pinHash && typeof merged.settings.pinHash !== 'string') merged.settings.pinHash = null;
+            const mloc = merged.settings.location;
+            merged.settings.location = mloc && isFinite(Number(mloc.lat)) && isFinite(Number(mloc.lng)) && Math.abs(Number(mloc.lat)) <= 90 && Math.abs(Number(mloc.lng)) <= 180
+              ? { lat: Number(mloc.lat), lng: Number(mloc.lng) } : null;
+            if (!merged.quran || typeof merged.quran !== 'object') merged.quran = { page: 1, dayKey: todayKey(), dayStartPage: 1 };
+            merged.quran.page = clamp(Math.round(Number(merged.quran.page) || 1), 1, 604);
+            merged.quran.dayStartPage = clamp(Math.round(Number(merged.quran.dayStartPage) || merged.quran.page), 1, 604);
+            if (!merged.tasbih || typeof merged.tasbih !== 'object') merged.tasbih = { preset: 'subhan', count: 0, counts: {}, dayCounts: {}, day: todayKey() };
+            if (!merged.tasbih.counts || typeof merged.tasbih.counts !== 'object') merged.tasbih.counts = {};
+            if (!merged.tasbih.dayCounts || typeof merged.tasbih.dayCounts !== 'object') merged.tasbih.dayCounts = {};
             merged.level = clamp(Number(merged.level) || 0, 0, LEVEL_LAST);
             state = merged;
             ensureScores();
@@ -1826,6 +2254,7 @@
       danger: true,
       onConfirm: () => {
         try { localStorage.removeItem(STORE_KEY); } catch (e) {}
+        setUnlocked(false);
         state = defaultState();
         applyTheme();
         updateHeader();
@@ -1875,6 +2304,28 @@
   }
 
   /* ============================ السبحة ============================ */
+  function syncTasbihToTask(presetId) {
+    if (!state.tasbih.dayCounts || typeof state.tasbih.dayCounts !== 'object') state.tasbih.dayCounts = {};
+    const dc = state.tasbih.dayCounts;
+    let taskId = null, val = 0;
+    if (presetId === 'istighfar') { taskId = 'istighfar'; val = dc.istighfar || 0; }
+    else if (presetId === 'salawat') { taskId = 'salawat'; val = dc.salawat || 0; }
+    else {
+      const tas = (dc.subhan || 0) + (dc.hamd || 0) + (dc.akbar || 0) + (dc.subhanhamd || 0);
+      if (tas) { taskId = 'tasbih'; val = tas; }
+    }
+    if (!taskId) return;
+    const rec = ensureDay();
+    const t = taskListFor(LEVELS[clamp(typeof rec.level === 'number' ? rec.level : state.level, 0, LEVEL_LAST)]).find(x => x.id === taskId);
+    if (!t) return;
+    const next = clamp(Math.max(Number(rec.v[taskId]) || 0, val), 0, targetOf(t));
+    if (next !== Number(rec.v[taskId] || 0)) {
+      rec.v[taskId] = next;
+      markDirty(rec);
+      if (currentView === 'today') updateTodayUI();
+    }
+  }
+
   function tapTasbih() {
     const { p, count } = getTasbih();
     if (count >= p.target) {
@@ -1895,7 +2346,13 @@
     state.tasbih.count = next;
     state.tasbih.totalToday = (Number(state.tasbih.totalToday) || 0) + 1;
     state.tasbih.totalAll = (Number(state.tasbih.totalAll) || 0) + 1;
+    if (!state.tasbih.counts || typeof state.tasbih.counts !== 'object') state.tasbih.counts = {};
+    state.tasbih.counts[p.id] = next;
+    if (state.tasbih.day !== todayKey()) { state.tasbih.day = todayKey(); state.tasbih.dayCounts = {}; }
+    if (!state.tasbih.dayCounts || typeof state.tasbih.dayCounts !== 'object') state.tasbih.dayCounts = {};
+    state.tasbih.dayCounts[p.id] = (Number(state.tasbih.dayCounts[p.id]) || 0) + 1;
     save();
+    syncTasbihToTask(p.id);
     updateTasbihUI();
     buzz(next >= p.target ? [15, 50, 15, 50, 15] : 8);
     tapSound();
@@ -1908,8 +2365,11 @@
     if (id === 'custom' && !state.settings.customTasbih) { customTasbihModal(); return; }
     const known = id === 'custom' ? state.settings.customTasbih : TASBIH_PRESETS.find(x => x.id === id);
     if (!known) return;
+    if (!state.tasbih.counts || typeof state.tasbih.counts !== 'object') state.tasbih.counts = {};
+    const currentKnown = state.tasbih.preset === 'custom' ? state.settings.customTasbih : TASBIH_PRESETS.find(x => x.id === state.tasbih.preset);
+    if (currentKnown) state.tasbih.counts[state.tasbih.preset] = clamp(Number(state.tasbih.count) || 0, 0, Number(currentKnown.target) || 0);
     state.tasbih.preset = id;
-    state.tasbih.count = 0;
+    state.tasbih.count = clamp(Number(state.tasbih.counts[id]) || 0, 0, Number(known.target) || 0);
     save();
     renderWird();
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -2030,7 +2490,10 @@
           renderJournal();
           break;
         case 'tasbih-reset':
-          state.tasbih.count = 0; save(); updateTasbihUI();
+          state.tasbih.count = 0;
+          if (!state.tasbih.counts || typeof state.tasbih.counts !== 'object') state.tasbih.counts = {};
+          state.tasbih.counts[state.tasbih.preset] = 0;
+          save(); updateTasbihUI();
           toast('أُعيدت السبحة إلى الصفر.', { icon: 'refresh' });
           break;
         case 'tasbih-preset': setTasbihPreset(actEl.getAttribute('data-preset')); break;
@@ -2038,6 +2501,57 @@
           state.settings.theme = actEl.getAttribute('data-theme-set') || 'dark';
           save(); applyTheme(); renderView('settings');
           break;
+        case 'digits-set':
+          state.settings.digits = actEl.getAttribute('data-digits') === 'western' ? 'western' : 'arabic';
+          save(); renderView('settings'); updateHeader();
+          break;
+        case 'use-location': useMyLocation(); break;
+        case 'clear-location':
+          state.settings.location = null; save(); renderView('settings');
+          toast('حُذف الموقع المحفوظ.', { icon: 'mosque' });
+          break;
+        case 'asr-set':
+          state.settings.asrMadhab = actEl.getAttribute('data-madhab') === 'hanafi' ? 'hanafi' : 'shafi';
+          save(); renderView('settings');
+          toast('حُفظت طريقة حساب العصر.', { type: 'good', icon: 'mosque' });
+          break;
+        case 'sync-prayer-reminders': syncPrayerReminders(); break;
+        case 'pin-set': pinSetModal(); break;
+        case 'pin-clear':
+          confirmModal({
+            title: 'إلغاء القفل المحلي',
+            sub: 'لن يُطلب الرقم السري عند فتح التطبيق.',
+            confirmText: 'إلغاء القفل',
+            onConfirm: () => { state.settings.pinHash = null; save(); renderView('settings'); toast('أُلغي القفل المحلي.', { icon: 'lock', title: 'تمّ' }); }
+          });
+          break;
+        case 'unlock': tryUnlock(); break;
+        case 'toggle-light': toggleLight(); break;
+        case 'dhikr-tap': tapDhikr(actEl.getAttribute('data-group'), actEl.getAttribute('data-idx'), actEl); break;
+        case 'open-day': openDayModal(actEl.getAttribute('data-day')); break;
+        case 'quran-page': {
+          ensureQuranDay();
+          const delta = Number(actEl.getAttribute('data-delta')) || 0;
+          state.quran.page = clamp(state.quran.page + delta, 1, 604);
+          save();
+          const readToday = Math.max(0, state.quran.page - state.quran.dayStartPage);
+          const rec = ensureDay();
+          const t = taskListFor(level()).find(x => x.id === 'quran');
+          if (t && readToday > 0) {
+            const next = clamp(Math.max(Number(rec.v.quran) || 0, readToday), 0, targetOf(t));
+            if (next !== Number(rec.v.quran || 0)) { rec.v.quran = next; markDirty(rec); }
+          }
+          const pageEl = document.querySelector('[data-quran-page]');
+          if (pageEl) pageEl.textContent = 'الصفحة ' + arNum(state.quran.page);
+          const infoEl = document.querySelector('[data-quran-info]');
+          if (infoEl) {
+            const remain = Math.max(0, 604 - state.quran.page);
+            infoEl.textContent = remain ? `تبقّى ${arNum(remain)} صفحة لإتمام الختمة` : 'أتممتَ الختمة — تقبّل الله';
+          }
+          if (currentView === 'today') updateTodayUI();
+          buzz(6);
+          break;
+        }
         case 'enable-notify': enableNotifications(); break;
         case 'test-notify':
           showSystemNotification('وقفة · تذكير تجريبي', 'حَاسِبُوا أَنْفُسَكُمْ قَبْلَ أَنْ تُحَاسَبُوا').then(ok => {
@@ -2109,6 +2623,7 @@
     });
 
     document.addEventListener('keydown', e => {
+      if (e.target && e.target.id === 'lockPin' && e.key === 'Enter') { e.preventDefault(); tryUnlock(); return; }
       if (e.target && e.target.matches('textarea') && e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
         e.preventDefault();
         save();
@@ -2135,8 +2650,13 @@
       toast('ثُبّت التطبيق. تجده على شاشتك الرئيسية.', { type: 'good', title: 'تمّ' });
     });
 
+    let hiddenAt = 0;
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') checkReminders(true);
+      if (document.visibilityState === 'hidden') { hiddenAt = Date.now(); return; }
+      if (document.visibilityState === 'visible') {
+        checkReminders(true);
+        if (state.settings.pinHash && window.__waqfaStarted && hiddenAt && Date.now() - hiddenAt > 60000) lockNow();
+      }
     });
 
     // تغيّر اليوم
@@ -2150,6 +2670,7 @@
         toast('يومٌ جديد — جدّد النية.', { title: weekdayName(new Date()), icon: 'sun' });
       }
       checkReminders(false);
+      updatePrayerCountdown();
     }, 30000);
   }
 
@@ -2236,12 +2757,9 @@
     } catch (err) { /* تجاهل */ }
   }
 
-  function init() {
-    loadState();
-    ensureScores();
-    applyTheme();
-    bindGlobal();
-
+  function startApp() {
+    if (window.__waqfaStarted) return;
+    window.__waqfaStarted = true;
     const firstRun = !state.profile.onboarded;
     if (firstRun) {
       renderView('today');
@@ -2249,11 +2767,11 @@
       $('#app').setAttribute('aria-hidden', 'false');
     } else {
       $('#onboarding').hidden = true;
+      $('#app').removeAttribute('aria-hidden');
       const initial = (location.hash || '').replace('#', '');
       go(['today', 'path', 'wird', 'journal', 'settings'].includes(initial) ? initial : 'today', { noScroll: true });
     }
     updateHeader();
-    registerSW();
     bindSync();
     updateInstallHint();
     backupReminder();
@@ -2288,6 +2806,16 @@
       if (mq.addEventListener) mq.addEventListener('change', onChange);
       else if (mq.addListener) mq.addListener(onChange);
     }
+  }
+
+  function init() {
+    loadState();
+    ensureScores();
+    applyTheme();
+    bindGlobal();
+    registerSW();
+    if (isPinLocked()) { renderLock(); return; }
+    startApp();
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);

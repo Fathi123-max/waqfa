@@ -1,0 +1,24 @@
+{
+  "name": "وَقْفَة — وقفة مع النفس",
+  "short_name": "وقفة",
+  "description": "برنامج متدرّج لمحاسبة النفس: الفرائض والسنن والقرآن والذكر والأخلاق، بمستويات ستّة وتذكيرات يومية.",
+  "lang": "ar",
+  "dir": "rtl",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#07130F",
+  "theme_color": "#07130F",
+  "categories": ["lifestyle", "productivity", "education"],
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
+    { "src": "icons/apple-touch-icon.png", "sizes": "180x180", "type": "image/png" }
+  ],
+  "shortcuts": [
+    { "name": "أعمال اليوم", "url": "./index.html", "icons": [{ "src": "icons/icon-192.png", "sizes": "192x192" }] },
+    { "name": "السبحة", "url": "./index.html#wird", "icons": [{ "src": "icons/icon-192.png", "sizes": "192x192" }] }
+  ]
+}

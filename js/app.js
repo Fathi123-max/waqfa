@@ -1,0 +1,1664 @@
+/* ============================================================
+   وَقْفَة — منطق التطبيق
+   كل البيانات تُحفظ محليًا على جهازك فقط.
+   ============================================================ */
+'use strict';
+
+(function () {
+  /* ============================ أدوات ============================ */
+  const $ = (sel, root) => (root || document).querySelector(sel);
+  const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
+  const DIGITS = '٠١٢٣٤٥٦٧٨٩';
+  const arNum = n => String(n).replace(/\d/g, d => DIGITS[+d]);
+  const pct = p => arNum(Math.round(p * 100));
+  const pad = n => String(n).padStart(2, '0');
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const icon = (name, cls) => `<svg class="ico ${cls || ''}" aria-hidden="true"><use href="#i-${name}"></use></svg>`;
+  const clamp = (n, a, b) => Math.min(b, Math.max(a, n));
+  const numPct = p => Math.round(clamp(Number(p) || 0, 0, 1) * 100) + '%';
+  // الاهتزاز قد يُحجب في بعض السياقات؛ نتجاهل الخطأ بهدوء
+  const buzz = pattern => { try { if (navigator.vibrate) navigator.vibrate(pattern); } catch (e) { /* تجاهل */ } };
+
+  const STORE_KEY = 'waqfa.state.v1';
+  const LEVEL_LAST = LEVELS.length - 1;
+
+  /* ---------- تواريخ ---------- */
+  function keyOf(d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
+  function parseKey(k) { const [y, m, d] = String(k).split('-').map(Number); return new Date(y, (m || 1) - 1, d || 1, 12, 0, 0); }
+  function todayKey() { return keyOf(new Date()); }
+  function addDays(key, n) { const d = parseKey(key); d.setDate(d.getDate() + n); return keyOf(d); }
+  function diffDays(a, b) { return Math.round((parseKey(a) - parseKey(b)) / 86400000); }
+  function weekdayIndex(d) { return (d.getDay() + 1) % 7; } // السبت = 0
+
+  function hijriDate(d) {
+    try {
+      return new Intl.DateTimeFormat('ar-SA-u-ca-islamic-umalqura', { day: 'numeric', month: 'long', year: 'numeric' }).format(d) + ' هـ';
+    } catch (e) { return ''; }
+  }
+  function gregorianDate(d) {
+    try { return new Intl.DateTimeFormat('ar-EG', { day: 'numeric', month: 'long', year: 'numeric' }).format(d); }
+    catch (e) { return keyOf(d); }
+  }
+  function weekdayName(d) {
+    try { return new Intl.DateTimeFormat('ar-EG', { weekday: 'long' }).format(d); }
+    catch (e) { return ''; }
+  }
+  function dayOfYear(d) {
+    const start = new Date(d.getFullYear(), 0, 0);
+    return Math.floor((d - start) / 86400000);
+  }
+
+  /* ============================ الحالة ============================ */
+  function defaultState() {
+    return {
+      v: 1,
+      profile: { name: '', started: todayKey(), onboarded: false },
+      level: 0,
+      levelStartedAt: todayKey(),
+      days: {},
+      settings: {
+        theme: 'dark',
+        notify: false,
+        reminders: DEFAULT_REMINDERS.map(r => Object.assign({}, r)),
+        fired: {},
+        valueOverride: null
+      },
+      tasbih: { preset: 'subhan', count: 0 },
+      meta: { installDismissed: false }
+    };
+  }
+
+  let state = defaultState();
+  let currentView = 'today';
+  let deferredInstall = null;
+  let storageBroken = false;
+
+  function loadState() {
+    try {
+      const raw = localStorage.getItem(STORE_KEY);
+      if (!raw) return;
+      const p = JSON.parse(raw);
+      const d = defaultState();
+      state = Object.assign(d, p);
+      state.profile = Object.assign(d.profile, p.profile || {});
+      state.settings = Object.assign(d.settings, p.settings || {});
+      if (!Array.isArray(state.settings.reminders) || !state.settings.reminders.length) {
+        state.settings.reminders = DEFAULT_REMINDERS.map(r => Object.assign({}, r));
+      }
+      state.settings.fired = state.settings.fired && typeof state.settings.fired === 'object' ? state.settings.fired : {};
+      state.days = p.days && typeof p.days === 'object' ? p.days : {};
+      state.tasbih = Object.assign(d.tasbih, p.tasbih || {});
+      state.level = clamp(Number(state.level) || 0, 0, LEVEL_LAST);
+      state.meta = Object.assign(d.meta, p.meta || {});
+      if (!state.profile.started || isNaN(parseKey(state.profile.started))) state.profile.started = todayKey();
+      if (!state.levelStartedAt || isNaN(parseKey(state.levelStartedAt))) state.levelStartedAt = state.profile.started;
+    } catch (e) {
+      console.warn('تعذّر تحميل البيانات', e);
+    }
+  }
+
+  function save() {
+    try {
+      localStorage.setItem(STORE_KEY, JSON.stringify(state));
+    } catch (e) {
+      if (!storageBroken) {
+        storageBroken = true;
+        toast('تعذّر حفظ البيانات على هذا المتصفح. صدّر نسخة احتياطية من الإعدادات.', { title: 'تنبيه', type: 'bad', duration: 7000 });
+      }
+    }
+  }
+
+  /* ============================ المستويات والحساب ============================ */
+  const level = () => LEVELS[clamp(state.level, 0, LEVEL_LAST)];
+  const todayRec = () => state.days[todayKey()] || null;
+
+  function ensureDay(key) {
+    const k = key || todayKey();
+    if (!state.days[k]) {
+      state.days[k] = {
+        v: {}, level: state.level, note: '',
+        tadabbur: { ayah: '', text: '' },
+        muhasabah: { nima: '', istighfar: '', ghad: '' },
+        score: 0, updated: 0
+      };
+    }
+    return state.days[k];
+  }
+
+  function markDirty(rec) {
+    rec.updated = Date.now();
+    rec.score = calcScore(rec).score;
+    save();
+  }
+
+  // هدف المهمة: المهام الثنائية هدفها ١
+  const targetOf = t => (t.type === 'bool' ? 1 : Math.max(1, Number(t.target) || 1));
+
+  function taskListFor(lvl) {
+    const out = [];
+    (lvl.groups || []).forEach(g => (g.tasks || []).forEach(t => out.push(Object.assign({ group: g.id }, t))));
+    return out;
+  }
+
+  function calcScore(rec) {
+    const lvl = LEVELS[clamp(rec && typeof rec.level === 'number' ? rec.level : state.level, 0, LEVEL_LAST)];
+    let total = 0, got = 0, done = 0, tasks = 0, missed = 0;
+    taskListFor(lvl).forEach(t => {
+      const tgt = targetOf(t);
+      const raw = Number(rec && rec.v ? rec.v[t.id] : 0) || 0;
+      const v = clamp(raw, 0, tgt);
+      total += t.w;
+      got += t.w * (v / tgt);
+      tasks += 1;
+      if (v >= tgt) done += 1;
+      else if (v <= 0) missed += 1;
+    });
+    return { score: total ? got / total : 0, done, tasks, missed, level: lvl };
+  }
+
+  function calcStats() {
+    const keys = Object.keys(state.days).filter(k => state.days[k] && state.days[k].updated).sort();
+    const totalDays = keys.length;
+    let totalPages = 0;
+    keys.forEach(k => { totalPages += Number(state.days[k].v && state.days[k].v.quran) || 0; });
+
+    let best = 0, run = 0;
+    if (keys.length) {
+      let cursor = parseKey(keys[0]);
+      const end = parseKey(todayKey());
+      for (let i = 0; i < 800 && cursor <= end; i++) {
+        const rec = state.days[keyOf(cursor)];
+        if (rec && rec.updated && rec.score >= PROGRAM.dayThreshold) { run += 1; best = Math.max(best, run); }
+        else run = 0;
+        cursor.setDate(cursor.getDate() + 1);
+      }
+    }
+
+    let current = 0;
+    let c = todayKey();
+    const tod = state.days[c];
+    if (!(tod && tod.updated && tod.score >= PROGRAM.dayThreshold)) c = addDays(c, -1);
+    for (let i = 0; i < 500; i++) {
+      const rec = state.days[c];
+      if (rec && rec.updated && rec.score >= PROGRAM.dayThreshold) { current += 1; c = addDays(c, -1); }
+      else break;
+    }
+
+    let tracked30 = 0, success30 = 0;
+    for (let i = 0; i < 30; i++) {
+      const rec = state.days[addDays(todayKey(), -i)];
+      if (rec && rec.updated) { tracked30 += 1; if (rec.score >= PROGRAM.dayThreshold) success30 += 1; }
+    }
+
+    return { totalDays, totalPages, best, current, tracked30, success30, rate30: tracked30 ? success30 / tracked30 : 0 };
+  }
+
+  function promotionInfo() {
+    const activeDays = Math.max(1, diffDays(todayKey(), state.levelStartedAt) + 1);
+    const windowDays = Math.min(activeDays, 30);
+    let successes = 0;
+    for (let i = 0; i < windowDays; i++) {
+      const rec = state.days[addDays(todayKey(), -i)];
+      if (rec && rec.updated && rec.score >= PROGRAM.dayThreshold) successes += 1;
+    }
+    const required = Math.ceil(windowDays * PROGRAM.successRatio);
+    const eligible = activeDays >= PROGRAM.minLevelDays && successes >= required;
+    return { activeDays, windowDays, successes, required, eligible, rate: windowDays ? successes / windowDays : 0 };
+  }
+
+  function getWeeklyValue() {
+    const lvl = level();
+    const start = state.profile.started || todayKey();
+    const weekIndex = Math.max(0, Math.floor(diffDays(todayKey(), start) / 7));
+    let vid = null;
+    const ov = state.settings.valueOverride;
+    if (ov && ov.week === weekIndex && VALUES.some(v => v.id === ov.id)) vid = ov.id;
+    if (!vid) vid = lvl.values[weekIndex % lvl.values.length];
+    return { value: VALUES.find(v => v.id === vid) || VALUES[0], weekIndex };
+  }
+
+  /* ============================ الشريط العلوي ============================ */
+  function updateHeader() {
+    const s = calcStats();
+    const el = $('#streakCount');
+    if (el) el.textContent = arNum(s.current);
+    const lp = $('#levelPill');
+    if (lp) lp.textContent = 'المستوى ' + arNum(level().id);
+    const sp = $('#streakPill');
+    if (sp) sp.title = s.current + ' يوم متتالٍ';
+  }
+
+  /* ============================ عرض: اليوم ============================ */
+  function ringBlock(p, label) {
+    const C = 2 * Math.PI * 52;
+    return `<div class="ring-wrap">
+      <svg class="ring" viewBox="0 0 120 120" aria-hidden="true">
+        <defs><linearGradient id="ringGrad" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#58C99B"/><stop offset="1" stop-color="#F3DFB2"/>
+        </linearGradient></defs>
+        <circle class="track" cx="60" cy="60" r="52"/>
+        <circle class="bar" cx="60" cy="60" r="52" stroke-dasharray="${C.toFixed(1)}" stroke-dashoffset="${(C * (1 - p)).toFixed(1)}"/>
+      </svg>
+      <div class="ring-center"><b data-ring-pct>${pct(p)}<i>٪</i></b><span>${label || 'إنجاز اليوم'}</span></div>
+    </div>`;
+  }
+
+  function taskChips(t, v) {
+    const tgt = targetOf(t);
+    const presets = Array.isArray(t.presets) && t.presets.length ? t.presets : [0, tgt];
+    return `<div class="chips" role="group" aria-label="${esc(t.label)}">` + presets.map(p => {
+      const on = Number(p) === Number(v);
+      const full = Number(p) >= tgt;
+      return `<button type="button" class="chip ${on ? 'on' : ''} ${full ? 'is-full' : ''}" data-act="set-task" data-task="${t.id}" data-val="${p}" aria-label="${arNum(p)} ${esc(t.unit || '')}" aria-pressed="${on}">${arNum(p)}${t.unit && (Number(p) === tgt || Number(p) === 0) ? `<span class="unit">${esc(t.unit)}</span>` : ''}</button>`;
+    }).join('') + '</div>';
+  }
+
+  function taskRow(t, rec) {
+    const tgt = targetOf(t);
+    const raw = Number(rec && rec.v ? rec.v[t.id] : 0) || 0;
+    const v = clamp(raw, 0, tgt);
+    const done = v >= tgt;
+    const badge = t.type === 'count'
+      ? `<span class="task-count">${arNum(v)} / ${arNum(tgt)}${t.unit ? ` <small>${esc(t.unit)}</small>` : ''}</span>`
+      : `<span class="task-count">${done ? 'تمّ' : ''}</span>`;
+    return `<div class="task ${done ? 'is-done' : ''}" data-task="${t.id}">
+      <button type="button" class="task-check" data-act="toggle-task" data-task="${t.id}" aria-pressed="${done}" aria-label="تبديل: ${esc(t.label)}">${icon('check')}</button>
+      <div class="task-body">
+        <div class="task-label-row"><span class="task-label">${esc(t.label)}</span>${badge}</div>
+        ${t.hint ? `<p class="task-hint">${esc(t.hint)}</p>` : ''}
+        ${t.type === 'count' ? taskChips(t, v) : ''}
+      </div>
+    </div>`;
+  }
+
+  function groupCard(g, rec) {
+    const meta = GROUP_META[g.id] || { title: g.id, icon: 'star', note: '' };
+    const done = g.tasks.filter(t => Number(rec && rec.v ? rec.v[t.id] : 0) >= targetOf(t)).length;
+    return `<section class="card task-group">
+      <div class="tg-head">
+        <div class="tg-icon">${icon(meta.icon)}</div>
+        <div class="tg-titles"><div class="tg-title">${esc(meta.title)}</div><div class="tg-note">${esc(meta.note)}</div></div>
+        <span class="tg-frac ${done === g.tasks.length ? 'done' : ''}" data-group-frac="${g.id}">${arNum(done)}/${arNum(g.tasks.length)}</span>
+      </div>
+      ${g.tasks.map(t => taskRow(t, rec)).join('')}
+    </section>`;
+  }
+
+  function dotsRow() {
+    const days = [];
+    for (let i = 6; i >= 0; i--) {
+      const k = addDays(todayKey(), -i);
+      const rec = state.days[k];
+      let cls = '';
+      if (rec && rec.updated) cls = rec.score >= PROGRAM.dayThreshold ? 'ok' : (rec.score >= 0.3 ? 'mid' : '');
+      days.push(`<span class="dot-day ${cls} ${i === 0 ? 'today' : ''}" title="${rec ? pct(rec.score) + '٪' : 'لا محاسبة'}"></span>`);
+    }
+    return `<div class="dots-row" aria-label="أيام الأسبوع الأخير">${days.join('')}</div>`;
+  }
+
+  function valueCard() {
+    const wv = getWeeklyValue();
+    const v = wv.value;
+    return `<section class="card value-card gold-edge">
+      <div class="value-top">
+        <span class="eyebrow">${icon('star')} قيمة الأسبوع</span>
+        <button type="button" class="chip-btn" data-act="change-value">تغيير</button>
+      </div>
+      <h3 class="value-title">${esc(v.title)}</h3>
+      <p class="value-ayah">﴿ ${esc(v.ayah)} ﴾</p>
+      <span class="value-ref">${esc(v.ref)}</span>
+      <div class="value-train">${icon('edit')}<p><b style="color:var(--text)">تدريب هذا الأسبوع:</b> ${esc(v.train)}</p></div>
+    </section>`;
+  }
+
+  function tadabburCard(rec) {
+    const lvl = level();
+    const tad = (rec && rec.tadabbur) || {};
+    return `<section class="card tadabbur-card">
+      <div class="row-between" style="margin-bottom:8px">
+        <span class="eyebrow">${icon('book')} تدبّر اليوم</span>
+        <span class="tafsir-pill">${esc(lvl.tafsir)}</span>
+      </div>
+      <p class="small muted" style="margin-bottom:10px">${esc(lvl.tadabburGoal)} — اقرأ بتفسيرك المختار، ثم اكتب ما فتح الله به عليك.</p>
+      <div class="field-row">
+        <div>
+          <label class="label" for="tadAyah">الآية أو المقطع</label>
+          <input class="input ayah-input" id="tadAyah" data-field="tad-ayah" value="${esc(tad.ayah)}" placeholder="﴿ اكتب الآية هنا… ﴾" autocomplete="off" />
+        </div>
+        <div>
+          <label class="label" for="tadText">خاطرة القلب</label>
+          <textarea class="textarea" id="tadText" data-field="tad-text" placeholder="ماذا وقفتَ عليه؟ وما الذي ستعمل به؟">${esc(tad.text)}</textarea>
+        </div>
+      </div>
+      <div class="row-between mt-8">
+        <span class="save-hint" data-save-hint="tad">${icon('check')} يُحفظ تلقائيًا</span>
+        <span class="tiny muted">${esc(lvl.quranGoal)} · ${esc(lvl.tafsir)}</span>
+      </div>
+    </section>`;
+  }
+
+  function renderToday() {
+    const lvl = level();
+    const rec = todayRec();
+    const c = rec ? calcScore(rec) : { score: 0, done: 0, tasks: taskListFor(lvl).length };
+    const p = clamp(c.score, 0, 1);
+    const hour = new Date().getHours();
+    let title = 'ابدأ يومك بخطوة';
+    if (p >= 1) title = 'أتممتَ يومك، تقبّل الله';
+    else if (p >= PROGRAM.dayThreshold) title = 'واصل، أنت في الطريق';
+    else if (hour >= 16) title = 'لم يفت الوقت بعد';
+    const status = p >= 1
+      ? `<span class="ok">أتممت جميع الأعمال</span>`
+      : p >= PROGRAM.dayThreshold
+        ? `<span class="ok">يومك ناجح — زد ما استطعت</span>`
+        : `<span class="warn">أكمل أعمالك ليكون يومك ناجحًا</span>`;
+    const name = state.profile.name ? ` · ${esc(state.profile.name)}` : '';
+
+    $('#view-today').innerHTML = `
+      <div class="date-line">
+        <span class="date-main"><b>${esc(weekdayName(new Date()))}</b> · ${esc(hijriDate(new Date()))}</span>
+        <span class="date-greg">${esc(gregorianDate(new Date()))}</span>
+      </div>
+
+      <section class="card hero gold-edge">
+        <div class="hero-head">
+          <div class="hero-info">
+            <span class="eyebrow">${icon('sparkle')} المستوى ${arNum(lvl.id)} · ${esc(lvl.name)}${name}</span>
+            <h2 class="hero-title">${esc(title)}</h2>
+            <div class="hero-status" id="heroStatus">
+              <span>أنجزتَ <b>${arNum(c.done)}</b> من ${arNum(c.tasks)} عملًا</span>
+              ${status}
+            </div>
+          </div>
+          ${ringBlock(p, 'إنجاز اليوم')}
+        </div>
+        <div class="hero-motto">﴿ ${esc(lvl.motto.text)} ﴾<span class="ref">${esc(lvl.motto.ref)}</span></div>
+        ${dotsRow()}
+      </section>
+
+      ${valueCard()}
+
+      <div class="section">
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">أعمالك اليوم</h2>
+            <div class="section-sub">ما تنفّذه أكثر مما تتركه = يوم ناجح</div>
+          </div>
+          <span class="save-hint" id="todaySaved">${icon('check')} تلقائي</span>
+        </div>
+        ${lvl.groups.map(g => groupCard(g, rec)).join('')}
+      </div>
+
+      ${tadabburCard(rec)}
+
+      <div class="row-between mt-16" style="padding-inline:4px">
+        <span class="tiny muted">الترقية تحتاج ${arNum(PROGRAM.minLevelDays)} يومًا بنسبة ${pct(PROGRAM.successRatio)}٪ نجاح</span>
+        <button type="button" class="chip-btn" data-go="path">المسار ${icon('arrow')}</button>
+      </div>
+      <p class="center tiny muted" style="margin-top:18px;line-height:2">﴿ وَأَن لَّيْسَ لِلْإِنسَانِ إِلَّا مَا سَعَىٰ ﴾</p>
+    `;
+    updateHeader();
+  }
+
+  function updateTodayUI() {
+    if (currentView !== 'today') { updateHeader(); return; }
+    const rec = todayRec();
+    const c = calcScore(rec || { v: {}, level: state.level });
+    const p = clamp(c.score, 0, 1);
+    const C = 2 * Math.PI * 52;
+    const bar = $('#view-today .ring .bar');
+    if (bar) bar.style.strokeDashoffset = String(C * (1 - p));
+    const pctEl = $('#view-today [data-ring-pct]');
+    if (pctEl) pctEl.innerHTML = pct(p) + '<i>٪</i>';
+    const hs = $('#heroStatus');
+    if (hs) {
+      const status = p >= 1 ? `<span class="ok">أتممت جميع الأعمال</span>`
+        : p >= PROGRAM.dayThreshold ? `<span class="ok">يومك ناجح — زد ما استطعت</span>`
+          : `<span class="warn">أكمل أعمالك ليكون يومك ناجحًا</span>`;
+      hs.innerHTML = `<span>أنجزتَ <b>${arNum(c.done)}</b> من ${arNum(c.tasks)} عملًا</span>${status}`;
+    }
+    const lvl = level();
+    lvl.groups.forEach(g => {
+      const frac = $(`#view-today [data-group-frac="${g.id}"]`);
+      if (!frac) return;
+      const done = g.tasks.filter(t => Number(rec && rec.v ? rec.v[t.id] : 0) >= targetOf(t)).length;
+      frac.textContent = `${arNum(done)}/${arNum(g.tasks.length)}`;
+      frac.classList.toggle('done', done === g.tasks.length);
+    });
+    $$('#view-today .task').forEach(row => {
+      const id = row.getAttribute('data-task');
+      const task = taskListFor(lvl).find(t => t.id === id);
+      if (!task) return;
+      const tgt = targetOf(task);
+      const v = clamp(Number(rec && rec.v ? rec.v[id] : 0) || 0, 0, tgt);
+      const done = v >= tgt;
+      row.classList.toggle('is-done', done);
+      const badge = $('.task-count', row);
+      if (badge) {
+        badge.innerHTML = task.type === 'count'
+          ? `${arNum(v)} / ${arNum(tgt)}${task.unit ? ` <small>${esc(task.unit)}</small>` : ''}`
+          : (done ? 'تمّ' : '');
+      }
+      const check = $('.task-check', row);
+      if (check) check.setAttribute('aria-pressed', String(done));
+      $$('.chip', row).forEach(chip => {
+        const val = Number(chip.getAttribute('data-val'));
+        chip.classList.toggle('on', val === v);
+        chip.setAttribute('aria-pressed', String(val === v));
+      });
+    });
+    updateHeader();
+  }
+
+  function setTask(id, val) {
+    const rec = ensureDay();
+    rec.v[id] = Number(val) || 0;
+    markDirty(rec);
+    updateTodayUI();
+    const hint = $('#todaySaved');
+    if (hint) { hint.classList.add('saved'); hint.innerHTML = icon('check') + ' حُفظ'; }
+  }
+
+  function toggleTask(id) {
+    const lvl = level();
+    const t = taskListFor(lvl).find(x => x.id === id);
+    if (!t) return;
+    const tgt = targetOf(t);
+    const rec = ensureDay();
+    const cur = Number(rec.v[id] || 0);
+    rec.v[id] = cur >= tgt ? 0 : tgt;
+    markDirty(rec);
+    updateTodayUI();
+    buzz(rec.v[id] ? 10 : 6);
+  }
+
+  function todayComplete() {
+    const rec = todayRec();
+    return rec && rec.updated && rec.score >= PROGRAM.dayThreshold;
+  }
+
+  /* ============================ عرض: المسار ============================ */
+  function levelState(i) {
+    if (i < state.level) return 'is-done';
+    if (i === state.level) return 'is-current';
+    return 'is-locked';
+  }
+
+  function renderPath() {
+    const lvl = level();
+    const info = promotionInfo();
+    const stats = calcStats();
+    const activeDays = info.activeDays;
+    const canPromote = info.eligible && state.level < LEVEL_LAST;
+    const finalDone = info.eligible && state.level === LEVEL_LAST;
+    const noDays = Math.max(0, PROGRAM.minLevelDays - activeDays);
+    const needSuccess = Math.max(0, info.required - info.successes);
+
+    const promoteNote = canPromote
+      ? `<div class="promote-box">${icon('sparkle')}<p><b>أهلٌ للترقية.</b> ثبّت قدمك، فما مضى من أيام النجاح شهادةٌ على صدقك. انتقل إذا اطمأن قلبك.</p></div>`
+      : finalDone
+        ? `<div class="promote-box">${icon('star')}<p><b>أتممتَ المسار.</b> اثبت على هذا، واجعل البرنامج خُلُقًا لا موسمًا.</p></div>`
+        : `<div class="promote-box" style="background:var(--input);border-color:var(--line-soft)">${icon('clock')}<p>${noDays > 0 ? `تبقّى <b>${arNum(noDays)}</b> يومًا على أقل مدة للمستوى. ` : ''}${needSuccess > 0 ? `وتحتاج <b>${arNum(needSuccess)}</b> يوم نجاح إضافيًا خلال نافذة ${arNum(info.windowDays)} يومًا.` : ''}</p></div>`;
+
+    $('#view-path').innerHTML = `
+      <div class="date-line"><span class="date-main">مسارك إلى الله خطوةً خطوة</span><span class="date-greg">منذ ${arNum(diffDays(todayKey(), state.profile.started) + 1)} يومًا</span></div>
+
+      <section class="card path-hero gold-edge">
+        <div class="path-hero-top">
+          <div>
+            <div class="path-level-no"><span class="no">${arNum(lvl.id)}</span><span class="lbl">من ${arNum(LEVELS.length)}</span></div>
+            <h2>${esc(lvl.name)}</h2>
+            <div class="path-sub">${esc(lvl.subtitle)}</div>
+          </div>
+          <button type="button" class="chip-btn" data-act="open-guide">${icon('info')} كيف يعمل؟</button>
+        </div>
+        <div class="path-motto">﴿ ${esc(lvl.motto.text)} ﴾<span class="ref">${esc(lvl.motto.ref)}</span></div>
+        <div class="path-meta">
+          <span class="meta-pill">${icon('calendar')} ${arNum(activeDays)} يومًا في المستوى</span>
+          <span class="meta-pill">${icon('star')} ${arNum(info.successes)}/${arNum(info.windowDays)} يوم نجاح</span>
+          <span class="meta-pill">${icon('book')} ${esc(lvl.quranGoal)}</span>
+        </div>
+      </section>
+
+      <section class="card progress-card section">
+        <div class="row-between" style="margin-bottom:14px">
+          <h3 style="font-size:15px;font-weight:700">شروط الترقية إلى المستوى ${arNum(Math.min(lvl.id + 1, LEVELS.length))}</h3>
+          <span class="tiny muted">${arNum(PROGRAM.minLevelDays)} يومًا · ${pct(PROGRAM.successRatio)}٪</span>
+        </div>
+        <div class="progress-line">
+          <div class="progress-label"><span>مدة المستوى</span><b>${arNum(Math.min(activeDays, PROGRAM.minLevelDays))} / ${arNum(PROGRAM.minLevelDays)}</b></div>
+          <div class="bar"><i style="width:${numPct(activeDays / PROGRAM.minLevelDays)}"></i></div>
+        </div>
+        <div class="progress-line">
+          <div class="progress-label"><span>أيام النجاح (آخر ${arNum(info.windowDays)} يومًا)</span><b>${arNum(info.successes)} / ${arNum(info.required)}</b></div>
+          <div class="bar green"><i style="width:${numPct(info.required ? info.successes / info.required : 0)}"></i></div>
+        </div>
+        <div class="progress-line">
+          <div class="progress-label"><span>نسبة الالتزام</span><b>${pct(info.rate)}٪</b></div>
+          <div class="bar"><i style="width:${numPct(info.rate)}"></i></div>
+        </div>
+        ${promoteNote}
+        ${state.level < LEVEL_LAST
+          ? `<button type="button" class="btn btn-gold btn-block mt-12" data-act="promote" ${canPromote ? '' : 'disabled'}>
+              ${icon('route')} ${canPromote ? 'انتقل إلى المستوى التالي' : 'الترقية بعد استيفاء الشروط'}
+            </button>`
+          : `<button type="button" class="btn btn-green btn-block mt-12" disabled>${icon('check')} أتممتَ المستويات الستة</button>`}
+      </section>
+
+      <section class="card section">
+        <span class="eyebrow">${icon('book')} موادّ مستواك</span>
+        <p class="small muted" style="margin-top:8px;line-height:2">${esc(lvl.intro)}</p>
+        <div class="info-list">
+          <div class="info-item">${icon('book')}<p><b>تفسيرك المرافق:</b> ${esc(lvl.tafsir)} — ${esc(lvl.tadabburGoal)}.</p></div>
+          <div class="info-item">${icon('star')}<p><b>ورد القرآن:</b> ${esc(lvl.quranGoal)}.</p></div>
+          ${lvl.read.map(r => `<div class="info-item">${icon('edit')}<p>${esc(r)}</p></div>`).join('')}
+        </div>
+        <div class="divider"></div>
+        <p style="font-family:var(--display);font-size:17px;line-height:2;color:var(--gold-hi)">${esc(lvl.advice)}</p>
+      </section>
+
+      <div class="section">
+        <div class="section-head"><h2 class="section-title">المستويات</h2><span class="section-sub">ستة أطوار</span></div>
+        <div class="levels-list">
+          ${LEVELS.map((l, i) => {
+            const st = levelState(i);
+            const label = st === 'is-current' ? 'أنت هنا' : st === 'is-done' ? 'مكتمل' : 'قادم';
+            return `<button type="button" class="level-item ${st}" data-act="level-info" data-level="${i}">
+              <span class="level-node">${arNum(l.id)}</span>
+              <span class="level-item-txt"><b>${esc(l.name)}</b><span>${esc(l.subtitle)} · ${esc(l.quranGoal)}</span></span>
+              <span class="level-state">${label}</span>
+            </button>`;
+          }).join('')}
+        </div>
+      </div>
+
+      <div class="section">
+        <div class="section-head"><h2 class="section-title">شاراتك</h2><span class="section-sub">${arNum(BADGES.filter(b => b.check(Object.assign({ level: state.level }, stats))).length)} من ${arNum(BADGES.length)}</span></div>
+        <div class="badges-grid">
+          ${BADGES.map(b => {
+            const on = !!b.check(Object.assign({ level: state.level }, stats));
+            return `<div class="badge ${on ? 'on' : ''}" title="${esc(b.desc)}">
+              <div class="badge-ico">${icon(b.icon)}</div>
+              <b>${esc(b.title)}</b><span>${esc(b.desc)}</span>
+            </div>`;
+          }).join('')}
+        </div>
+      </div>
+    `;
+    updateHeader();
+  }
+
+  /* ============================ عرض: الورد ============================ */
+  function getTasbih() {
+    const p = TASBIH_PRESETS.find(x => x.id === state.tasbih.preset) || TASBIH_PRESETS[0];
+    const count = clamp(Number(state.tasbih.count) || 0, 0, p.target);
+    return { p, count };
+  }
+
+  function tasbihCard() {
+    const { p, count } = getTasbih();
+    const R = 94, C = 2 * Math.PI * R;
+    const pRatio = clamp(count / p.target, 0, 1);
+    return `<section class="card tasbih-card gold-edge">
+      <span class="eyebrow">${icon('beads')} السبحة الرقمية</span>
+      <div class="tasbih-phrase">${esc(p.phrase)}</div>
+      <button type="button" class="tasbih-tap" data-act="tasbih" aria-label="سبّح — ${esc(p.phrase)}">
+        <svg class="tasbih-ring" viewBox="0 0 200 200" aria-hidden="true">
+          <circle class="tr" cx="100" cy="100" r="${R}"/>
+          <circle class="br" cx="100" cy="100" r="${R}" stroke-dasharray="${C.toFixed(1)}" stroke-dashoffset="${(C * (1 - pRatio)).toFixed(1)}"/>
+        </svg>
+        <b data-tasbih-count>${arNum(count)}</b>
+        <small>من ${arNum(p.target)} — اضغط للتسبيح</small>
+      </button>
+      <div class="tasbih-complete" data-tasbih-done>${count >= p.target ? 'تمّ وردك، تقبّل الله' : ''}</div>
+      <div class="row-between mt-8" style="padding-inline:2px">
+        <span class="save-hint">${icon('check')} محفوظ محليًا</span>
+        <button type="button" class="chip-btn" data-act="tasbih-reset">${icon('refresh')} إعادة</button>
+      </div>
+      <div class="tasbih-presets">
+        ${TASBIH_PRESETS.map(x => `<button type="button" class="chip ${x.id === p.id ? 'on' : ''}" data-act="tasbih-preset" data-preset="${x.id}" aria-pressed="${x.id === p.id}">${esc(x.title)}</button>`).join('')}
+      </div>
+    </section>`;
+  }
+
+  function renderWird() {
+    const dua = DUAS[dayOfYear(new Date()) % DUAS.length];
+    $('#view-wird').innerHTML = `
+      <div class="date-line"><span class="date-main">وردك اليومي</span><span class="date-greg">﴿ وَاذْكُر رَّبَّكَ كَثِيرًا ﴾</span></div>
+      ${tasbihCard()}
+
+      <section class="card section dua-card">
+        <span class="eyebrow">${icon('sparkle')} دعاء اليوم</span>
+        <p class="dua-text">${esc(dua.text)}</p>
+        <span class="dua-ref">${esc(dua.ref)}</span>
+      </section>
+
+      <div class="section">
+        <div class="section-head"><h2 class="section-title">الأذكار</h2><span class="section-sub">من صحيح السنة</span></div>
+        ${ADHKAR.map(a => `<details class="acc">
+          <summary>
+            <span class="acc-ico">${icon(a.icon)}</span>
+            <span class="acc-titles"><b>${esc(a.title)}</b><span>${esc(a.time)} · ${arNum(a.items.length)} أذكار</span></span>
+            <span class="acc-arrow">${icon('chevron')}</span>
+          </summary>
+          <div class="acc-body">
+            ${a.items.map(it => `<div class="dhikr">
+              <div class="dhikr-text">${esc(it.text)}</div>
+              <div class="dhikr-meta"><span class="dhikr-count">${esc(it.count)}</span>${it.note ? `<span class="dhikr-note">${esc(it.note)}</span>` : ''}</div>
+            </div>`).join('')}
+          </div>
+        </details>`).join('')}
+      </div>
+
+      <section class="card section">
+        <span class="eyebrow">${icon('sparkle')} قيمة الأسبوع</span>
+        <p class="small muted mt-8" style="line-height:2">${esc(getWeeklyValue().value.train)}</p>
+        <button type="button" class="btn btn-sm btn-ghost mt-12" data-go="today">${icon('arrow')} عُد إلى أعمال اليوم</button>
+      </section>
+      <p class="center tiny muted" style="margin-top:18px;line-height:2">﴿ أَلَا بِذِكْرِ اللَّهِ تَطْمَئِنُّ الْقُلُوبُ ﴾</p>
+    `;
+    updateHeader();
+  }
+
+  function updateTasbihUI() {
+    const { p, count } = getTasbih();
+    const R = 94, C = 2 * Math.PI * R;
+    const ratio = clamp(count / p.target, 0, 1);
+    const b = $('#view-wird [data-tasbih-count]');
+    if (b) b.textContent = arNum(count);
+    const br = $('#view-wird .tasbih-ring .br');
+    if (br) br.style.strokeDashoffset = String(C * (1 - ratio));
+    const done = $('#view-wird [data-tasbih-done]');
+    if (done) done.textContent = count >= p.target ? 'تمّ وردك، تقبّل الله' : '';
+    const tap = $('#view-wird .tasbih-tap');
+    if (tap) {
+      tap.classList.remove('bump');
+      void tap.offsetWidth;
+      tap.classList.add('bump');
+    }
+    $$('#view-wird .tasbih-presets .chip').forEach(chip => {
+      const on = chip.getAttribute('data-preset') === p.id;
+      chip.classList.toggle('on', on);
+      chip.setAttribute('aria-pressed', String(on));
+    });
+  }
+
+  /* ============================ عرض: المحاسبة ============================ */
+  function firstRecordKey() {
+    const keys = Object.keys(state.days).filter(k => state.days[k] && state.days[k].updated).sort();
+    return keys.length ? keys[0] : state.profile.started;
+  }
+
+  function heatCell(key, todayK) {
+    const floor = firstRecordKey();
+    const rec = key >= floor ? state.days[key] : null;
+    let cls = '';
+    if (rec && rec.updated) {
+      const s = rec.score || 0;
+      cls = s >= 0.8 ? 'l4' : s >= 0.6 ? 'l3' : s >= 0.4 ? 'l2' : 'l1';
+    }
+    const title = rec && rec.updated
+      ? `${gregorianDate(parseKey(key))} — ${pct(rec.score)}٪`
+      : gregorianDate(parseKey(key));
+    return `<span class="hm-cell ${cls} ${key === todayK ? 'today' : ''}" title="${esc(title)}"></span>`;
+  }
+
+  function renderJournal() {
+    const stats = calcStats();
+    const todayK = todayKey();
+    const rec = todayRec() || { muhasabah: {}, note: '', tadabbur: {} };
+    const written = Object.keys(state.days).filter(k => state.days[k] && state.days[k].updated).length;
+    const m = rec.muhasabah || {};
+
+    // خريطة الحرارة: 13 أسبوعًا
+    const today = new Date();
+    const startOfWeek = new Date(today);
+    startOfWeek.setDate(today.getDate() - weekdayIndex(today));
+    const cells = [];
+    for (let w = 12; w >= 0; w--) {
+      for (let d = 0; d < 7; d++) {
+        const day = new Date(startOfWeek);
+        day.setDate(startOfWeek.getDate() - w * 7 + d);
+        const k = keyOf(day);
+        cells.push(k > todayK ? `<span class="hm-cell empty"></span>` : heatCell(k, todayK));
+      }
+    }
+
+    const entries = Object.keys(state.days)
+      .filter(k => state.days[k] && state.days[k].updated)
+      .sort().reverse()
+      .map(k => ({ k, r: state.days[k] }))
+      .filter(x => {
+        const r = x.r;
+        return (r.note && r.note.trim()) || (r.tadabbur && (r.tadabbur.text || r.tadabbur.ayah)) ||
+          (r.muhasabah && (r.muhasabah.nima || r.muhasabah.istighfar || r.muhasabah.ghad));
+      })
+      .slice(0, 15);
+
+    $('#view-journal').innerHTML = `
+      <div class="date-line"><span class="date-main">محاسبة النفس</span><span class="date-greg">حَاسِبُوا أَنْفُسَكُمْ قَبْلَ أَنْ تُحَاسَبُوا</span></div>
+
+      <div class="stats-grid">
+        <div class="stat"><b>${arNum(stats.totalDays)}<small> يوم</small></b><span>أيام المحاسبة</span></div>
+        <div class="stat"><b>${pct(stats.rate30)}<small>٪</small></b><span>نجاح آخر ٣٠ يومًا</span></div>
+        <div class="stat"><b>${arNum(stats.best)}<small> يوم</small></b><span>أطول سلسلة</span></div>
+        <div class="stat"><b>${arNum(stats.totalPages)}<small> صفحة</small></b><span>ورد القرآن</span></div>
+      </div>
+
+      <section class="card section">
+        <div class="row-between" style="margin-bottom:12px">
+          <span class="eyebrow">${icon('calendar')} آخر ١٣ أسبوعًا</span>
+          <span class="tiny muted">${arNum(stats.current)} يوم متتالٍ</span>
+        </div>
+        <div class="heatmap-wrap">
+          <div class="hm-flex">
+            <div class="hm-days"><span>س</span><span>ح</span><span>ن</span><span>ث</span><span>ر</span><span>خ</span><span>ج</span></div>
+            <div class="heatmap">${cells.join('')}</div>
+          </div>
+        </div>
+        <div class="hm-legend">
+          <span>أقل</span><span class="hm-cell"></span><span class="hm-cell l1"></span><span class="hm-cell l2"></span><span class="hm-cell l3"></span><span class="hm-cell l4"></span><span>أكثر</span>
+        </div>
+      </section>
+
+      <section class="card section">
+        <span class="eyebrow">${icon('notebook')} وقفة اليوم</span>
+        <p class="small muted" style="margin:6px 0 14px">ثلاثة أسئلة قصيرة، تُغلق بها يومك بصدق.</p>
+        <div style="display:flex;flex-direction:column;gap:12px">
+          <div><label class="label" for="jNima">ما أنعم الله به عليّ اليوم؟</label>
+            <textarea class="textarea" id="jNima" data-field="j-nima" placeholder="نعمةٌ أشكر الله عليها…" style="min-height:72px">${esc(m.nima)}</textarea></div>
+          <div><label class="label" for="jIstighfar">مِمّ أستغفر الله اليوم؟</label>
+            <textarea class="textarea" id="jIstighfar" data-field="j-istighfar" placeholder="تقصيرٌ أعترف به وأتوب منه…" style="min-height:72px">${esc(m.istighfar)}</textarea></div>
+          <div><label class="label" for="jGhad">ما الذي سأفعله غدًا؟</label>
+            <textarea class="textarea" id="jGhad" data-field="j-ghad" placeholder="خطوةٌ واحدة صغيرة، صادقة…" style="min-height:72px">${esc(m.ghad)}</textarea></div>
+          <div><label class="label" for="jNote">وقفة حرّة</label>
+            <textarea class="textarea" id="jNote" data-field="j-note" placeholder="ما في قلبك الآن…" style="min-height:72px">${esc(rec.note || '')}</textarea></div>
+        </div>
+        <div class="row-between mt-8"><span class="save-hint" data-save-hint="journal">${icon('check')} يُحفظ تلقائيًا</span><span class="tiny muted">لا يراه أحد</span></div>
+      </section>
+
+      <div class="section">
+        <div class="section-head"><h2 class="section-title">وقفاتك السابقة</h2><span class="section-sub">${arNum(written)} سجل</span></div>
+        <div class="entries">
+          ${entries.length ? entries.map(({ k, r }) => {
+            const mm = r.muhasabah || {};
+            const tad = r.tadabbur || {};
+            return `<article class="entry">
+              <div class="entry-head">
+                <span class="entry-date">${esc(weekdayName(parseKey(k)))} ${esc(hijriDate(parseKey(k)))}</span>
+                <span class="entry-score">${pct(r.score || 0)}٪ · المستوى ${arNum((r.level || 0) + 1)}</span>
+              </div>
+              ${mm.nima ? `<p class="entry-line"><b>نعمة:</b> ${esc(mm.nima)}</p>` : ''}
+              ${mm.istighfar ? `<p class="entry-line"><b>استغفار:</b> ${esc(mm.istighfar)}</p>` : ''}
+              ${mm.ghad ? `<p class="entry-line"><b>غدًا:</b> ${esc(mm.ghad)}</p>` : ''}
+              ${tad.ayah || tad.text ? `<p class="entry-line"><b>تدبّر:</b> ${esc(tad.ayah || '')} ${tad.text ? '— ' + esc(tad.text) : ''}</p>` : ''}
+              ${r.note ? `<p class="entry-line"><b>خاطرة:</b> ${esc(r.note)}</p>` : ''}
+            </article>`;
+          }).join('') : `<div class="card"><div class="empty-state">${icon('notebook')}<div>لم تكتب وقفةً بعد.<br>اجلس دقيقةً واحدة، واكتب بصدق.</div></div></div>`}
+        </div>
+      </div>
+      <p class="center tiny muted" style="margin-top:18px;line-height:2">﴿ يَوْمَئِذٍ تُعْرَضُونَ لَا تَخْفَىٰ مِنكُمْ خَافِيَةٌ ﴾</p>
+    `;
+    updateHeader();
+  }
+
+  /* ============================ عرض: الإعدادات ============================ */
+  function notifyPermission() {
+    if (!('Notification' in window)) return 'unsupported';
+    return Notification.permission;
+  }
+
+  function renderSettings() {
+    const perm = notifyPermission();
+    const permLabel = perm === 'granted' ? 'مفعّلة' : perm === 'denied' ? 'مرفوضة من المتصفح' : perm === 'unsupported' ? 'غير مدعومة هنا' : 'تحتاج إذنًا';
+    const installable = !!deferredInstall;
+    $('#view-settings').innerHTML = `
+      <div class="date-line"><span class="date-main">الإعدادات</span><span class="date-greg">كل شيء في جهازك</span></div>
+
+      <section class="card gold-edge">
+        <span class="eyebrow">${icon('user')} حسابك</span>
+        <label class="label mt-8" for="profileName">الاسم (يظهر لك فقط)</label>
+        <input class="input" id="profileName" data-field="profile-name" value="${esc(state.profile.name)}" placeholder="اكتب اسمك…" maxlength="40" />
+        <div class="row-between mt-12">
+          <span class="tiny muted">بدأت المسار في ${esc(gregorianDate(parseKey(state.profile.started)))}</span>
+          <span class="tiny muted">المستوى ${arNum(level().id)}</span>
+        </div>
+      </section>
+
+      <section class="card section">
+        <span class="eyebrow">${icon('sun')} المظهر</span>
+        <div class="seg mt-8">
+          <button type="button" class="${state.settings.theme === 'dark' ? 'on' : ''}" data-act="theme" data-theme-set="dark">ليلي</button>
+          <button type="button" class="${state.settings.theme === 'light' ? 'on' : ''}" data-act="theme" data-theme-set="light">نهاري</button>
+        </div>
+      </section>
+
+      <section class="card section">
+        <div class="row-between">
+          <span class="eyebrow">${icon('bell')} التذكيرات</span>
+          <span class="tiny muted">${permLabel}</span>
+        </div>
+        <p class="tiny muted" style="margin-top:6px;line-height:1.9">تذكيرات لطيفة تُعيدك إلى وردك. تعمل عند فتح التطبيق أو تثبيته، وتحتاج إذن الإشعارات.</p>
+        <div class="setting-row">
+          <div class="setting-ico">${icon('bell')}</div>
+          <div class="setting-txt"><b>إشعارات النظام</b><span>${perm === 'granted' ? 'ستصلك التذكيرات كإشعارات.' : 'اسمح بالإشعارات لتصل حتى خارج التطبيق.'}</span></div>
+          <button type="button" class="btn btn-sm ${perm === 'granted' ? 'btn-ghost' : 'btn-gold'}" data-act="${perm === 'granted' ? 'test-notify' : 'enable-notify'}">${perm === 'granted' ? 'تجربة' : 'تمكين'}</button>
+        </div>
+        <div class="mt-8">
+          ${state.settings.reminders.map(r => `<div class="reminder-row">
+            <input type="time" class="timeinput" value="${esc(r.time)}" data-rem-time="${esc(r.id)}" aria-label="وقت تذكير ${esc(r.title)}" />
+            <span class="r-txt"><b>${esc(r.title)}</b><span>${esc(r.body)}</span></span>
+            <label class="switch" title="تشغيل/إيقاف">
+              <input type="checkbox" data-rem-toggle="${esc(r.id)}" ${r.enabled ? 'checked' : ''} aria-label="تشغيل تذكير ${esc(r.title)}" />
+              <span class="track"></span>
+            </label>
+            <button type="button" class="r-del" data-act="del-reminder" data-id="${esc(r.id)}" aria-label="حذف التذكير">${icon('x')}</button>
+          </div>`).join('')}
+        </div>
+        <div class="btn-row mt-12">
+          <button type="button" class="btn btn-sm btn-ghost" data-act="add-reminder">${icon('plus')} أضف تذكيرًا</button>
+          <button type="button" class="btn btn-sm btn-ghost" data-act="test-notify">${icon('bell')} تذكير تجريبي</button>
+        </div>
+      </section>
+
+      <section class="card section">
+        <span class="eyebrow">${icon('shield')} بياناتك</span>
+        <p class="tiny muted" style="margin-top:6px;line-height:1.9">كل شيء محفوظ في هذا الجهاز فقط، دون حساب أو خادم. صدّر نسخة احتياطية بين الحين والحين.</p>
+        <div class="btn-row mt-12">
+          <button type="button" class="btn btn-sm" data-act="export">${icon('download')} تصدير نسخة</button>
+          <button type="button" class="btn btn-sm" data-act="import">${icon('upload')} استيراد</button>
+          <button type="button" class="btn btn-sm btn-danger" data-act="reset">${icon('trash')} تصفير</button>
+        </div>
+        <input type="file" id="importFile" accept="application/json,.json" class="hidden" />
+      </section>
+
+      <section class="card section">
+        <span class="eyebrow">${icon('route')} خيارات متقدمة</span>
+        <label class="label mt-8" for="levelSelect">تغيير المستوى يدويًا</label>
+        <select class="select" id="levelSelect">
+          ${LEVELS.map((l, i) => `<option value="${i}" ${i === state.level ? 'selected' : ''}>${arNum(l.id)} — ${esc(l.name)}</option>`).join('')}
+        </select>
+        <p class="tiny muted mt-8">سيبدأ عدّ المستوى المختار من اليوم، دون حذف سجلاتك.</p>
+        ${installable ? `<button type="button" class="btn btn-gold btn-block mt-12" data-act="install">${icon('download')} ثبّت التطبيق على جهازك</button>` : ''}
+      </section>
+
+      <section class="card section">
+        <span class="eyebrow">${icon('info')} عن البرنامج</span>
+        <p class="about-quote">﴿ وَلْتَنظُرْ نَفْسٌ مَّا قَدَّمَتْ لِغَدٍ ﴾</p>
+        <p class="small muted center" style="line-height:2">وقفَة برنامجٌ شخصي لمحاسبة النفس،<br>لا يراه أحدٌ إلا الله. الإصدار ${esc(PROGRAM.version)}</p>
+        <div class="btn-row mt-12" style="justify-content:center">
+          <button type="button" class="btn btn-sm btn-ghost" data-act="open-guide">${icon('info')} دليل البرنامج</button>
+        </div>
+      </section>
+      <p class="center tiny muted" style="margin-top:18px;line-height:2">اللهم أعنّا على ذكرك وشكرك وحسن عبادتك</p>
+    `;
+    updateHeader();
+  }
+
+  /* ============================ التنقل ============================ */
+  function renderView(v) {
+    if (v === 'today') renderToday();
+    else if (v === 'path') renderPath();
+    else if (v === 'wird') renderWird();
+    else if (v === 'journal') renderJournal();
+    else if (v === 'settings') renderSettings();
+  }
+
+  function go(view, opts) {
+    if (!['today', 'path', 'wird', 'journal', 'settings'].includes(view)) view = 'today';
+    currentView = view;
+    $$('.view').forEach(sec => { sec.hidden = sec.getAttribute('data-view') !== view; });
+    $$('.tab').forEach(t => {
+      const on = t.getAttribute('data-go') === view;
+      t.classList.toggle('is-active', on);
+      if (on) t.setAttribute('aria-current', 'page'); else t.removeAttribute('aria-current');
+    });
+    renderView(view);
+    try {
+      if (view !== 'today' && location.hash !== '#' + view) history.replaceState(null, '', '#' + view);
+      else if (view === 'today' && location.hash) history.replaceState(null, '', location.pathname + location.search);
+    } catch (e) { /* file:// قد يمنع */ }
+    if (!opts || !opts.noScroll) window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  /* ============================ التهيئة الأولى ============================ */
+  let obNotifyChoice = true;
+
+  function renderOnboarding() {
+    const onb = $('#onboarding');
+    onb.hidden = false;
+    onb.innerHTML = `<div class="ob-inner">
+      <div class="ob-mark">
+        <svg viewBox="0 0 40 40" aria-hidden="true">
+          <defs><linearGradient id="obg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#F3DFB2"/><stop offset="1" stop-color="#CBA463"/></linearGradient></defs>
+          <circle cx="20" cy="20" r="18.4" fill="none" stroke="url(#obg)" stroke-opacity=".45"/>
+          <path d="M22.7 9.4a11 11 0 1 0 7.1 17.6A10 10 0 1 1 22.7 9.4Z" fill="url(#obg)"/>
+          <path d="m31.5 12.5.9 2.4 2.4.9-2.4.9-.9 2.4-.9-2.4-2.4-.9 2.4-.9.9-2.4Z" fill="#EBD3A2"/>
+        </svg>
+      </div>
+      <h1 class="ob-title">وَقْفَة</h1>
+      <p class="ob-sub">وَقْفَةٌ مَعَ النَّفْس</p>
+      <p class="ob-ayah">﴿ يَوْمَئِذٍ تُعْرَضُونَ لَا تَخْفَىٰ مِنكُمْ خَافِيَةٌ ﴾</p>
+      <p class="ob-ref">الحاقة ١٨</p>
+      <p class="ob-body">برنامجٌ متدرّج تُحاسب فيه نفسك كل يوم،<br>من الفرائض إلى الإحسان، بخطواتٍ صغيرةٍ ثابتة.</p>
+
+      <ul class="ob-list">
+        <li>${icon('route')}<span><b style="color:var(--text)">ستة مستويات</b> — تبدأ بالفرائض وتنتهي بقيام الليل وورد الجزئين.</span></li>
+        <li>${icon('book')}<span><b style="color:var(--text)">وردٌ متدرّج</b> — صفحات القرآن، والتدبّر، والتفسير خطوةً خطوة.</span></li>
+        <li>${icon('bell')}<span><b style="color:var(--text)">تذكيرات لطيفة</b> — تُعيدك إن نسيت، في أوقات الصلوات والأوراد.</span></li>
+        <li>${icon('shield')}<span><b style="color:var(--text)">خصوصية تامة</b> — لا حساب ولا خادم؛ لا يراه أحد.</span></li>
+      </ul>
+
+      <div class="ob-field">
+        <label class="label" for="obName">اسمك (اختياري)</label>
+        <input class="input" id="obName" placeholder="حتى تُناديك…" maxlength="40" autocomplete="name" />
+      </div>
+
+      <div class="setting-row" style="margin-top:6px">
+        <div class="setting-ico">${icon('bell')}</div>
+        <div class="setting-txt"><b>تذكيرات يومية</b><span>يمكنك تغييرها لاحقًا من الإعدادات.</span></div>
+        <label class="switch"><input type="checkbox" id="obNotify" ${obNotifyChoice ? 'checked' : ''} aria-label="تذكيرات يومية" /><span class="track"></span></label>
+      </div>
+
+      <div class="ob-actions">
+        <button type="button" class="btn btn-gold btn-block" data-act="start-program">${icon('sparkle')} ابدأ المسار</button>
+      </div>
+      <p class="ob-note">${icon('lock')} بياناتك تبقى في جهازك، ولا تُرسل إلى أي مكان</p>
+    </div>`;
+  }
+
+  function startProgram() {
+    const nameEl = $('#obName');
+    const notifyEl = $('#obNotify');
+    const wantNotify = !!(notifyEl && notifyEl.checked);
+    state.profile.name = nameEl ? nameEl.value.trim() : '';
+    state.profile.onboarded = true;
+    state.profile.started = todayKey();
+    state.levelStartedAt = todayKey();
+    state.level = 0;
+    if (wantNotify && 'Notification' in window && Notification.permission === 'default') {
+      requestNotifyPermission().then(ok => {
+        state.settings.notify = !!ok;
+        save();
+      }).catch(() => {});
+    }
+    save();
+    $('#onboarding').hidden = true;
+    go('today', { noScroll: true });
+    toast(nameEl && nameEl.value.trim() ? `أهلًا ${nameEl.value.trim()}، بسم الله نبدأ` : 'بسم الله نبدأ', {
+      title: 'المستوى الأول — البداية', type: 'good', duration: 6000, icon: 'sparkle'
+    });
+    setTimeout(() => {
+      if (wantNotify && notifyPermission() !== 'granted') {
+        toast('ستظهر التذكيرات داخل التطبيق. يمكنك تمكين الإشعارات من الإعدادات.', { title: 'تذكير', icon: 'bell', duration: 6000 });
+      }
+    }, 6500);
+  }
+
+  /* ============================ النوافذ ============================ */
+  let activeModal = null;
+
+  function closeModal() {
+    if (!activeModal) return;
+    const el = activeModal;
+    activeModal = null;
+    el.remove();
+    document.body.style.overflow = '';
+    document.removeEventListener('keydown', modalKeyHandler);
+  }
+
+  function modalKeyHandler(e) {
+    if (e.key === 'Escape') closeModal();
+  }
+
+  function openModal(opts) {
+    closeModal();
+    const veil = document.createElement('div');
+    veil.className = 'modal-veil';
+    veil.innerHTML = `<div class="modal" role="dialog" aria-modal="true" aria-label="${esc(opts.title || '')}">
+      <div class="modal-grab"></div>
+      ${opts.closable !== false ? `<button type="button" class="modal-close" data-modal-close aria-label="إغلاق">${icon('x')}</button>` : ''}
+      ${opts.title ? `<h2>${esc(opts.title)}</h2>` : ''}
+      ${opts.sub ? `<p class="modal-sub">${esc(opts.sub)}</p>` : ''}
+      <div class="modal-body">${opts.body || ''}</div>
+      ${opts.actions && opts.actions.length ? `<div class="modal-actions">${opts.actions.map((a, i) => `<button type="button" class="btn ${a.danger ? 'btn-danger' : a.gold ? 'btn-gold' : a.green ? 'btn-green' : a.ghost ? 'btn-ghost' : ''}" data-modal-action="${i}">${a.icon ? icon(a.icon) : ''}${esc(a.label)}</button>`).join('')}</div>` : ''}
+    </div>`;
+    document.getElementById('modalRoot').appendChild(veil);
+    activeModal = veil;
+    document.body.style.overflow = 'hidden';
+    document.addEventListener('keydown', modalKeyHandler);
+
+    veil.addEventListener('click', e => {
+      if (e.target === veil && opts.closable !== false) closeModal();
+      if (e.target.closest('[data-modal-close]')) closeModal();
+      const btn = e.target.closest('[data-modal-action]');
+      if (btn) {
+        const idx = Number(btn.getAttribute('data-modal-action'));
+        const act = opts.actions[idx];
+        if (!act) return;
+        if (act.fn) {
+          const keep = act.fn();
+          if (keep === false) return;
+        }
+        closeModal();
+      }
+    });
+    const focusable = veil.querySelector('button');
+    if (focusable) setTimeout(() => focusable.focus({ preventScroll: true }), 40);
+    return veil;
+  }
+
+  function confirmModal(opts) {
+    openModal({
+      title: opts.title,
+      sub: opts.sub,
+      body: opts.body || '',
+      actions: [
+        { label: 'إلغاء', ghost: true },
+        { label: opts.confirmText || 'تأكيد', danger: opts.danger, gold: !opts.danger, fn: opts.onConfirm }
+      ]
+    });
+  }
+
+  function celebrate(container) {
+    if (!container) return;
+    const wrap = document.createElement('div');
+    wrap.className = 'celebrate';
+    for (let i = 0; i < 22; i++) {
+      const s = document.createElement('span');
+      s.className = 'spark';
+      s.style.left = (10 + Math.random() * 80) + '%';
+      s.style.top = (18 + Math.random() * 30) + '%';
+      s.style.setProperty('--dx', (Math.random() * 140 - 70) + 'px');
+      s.style.setProperty('--dy', (Math.random() * -160 - 20) + 'px');
+      s.style.animationDelay = (Math.random() * 0.5) + 's';
+      s.style.background = Math.random() > 0.5 ? '#D9B77B' : '#58C99B';
+      wrap.appendChild(s);
+    }
+    container.appendChild(wrap);
+  }
+
+  function promote() {
+    const info = promotionInfo();
+    if (!info.eligible) return;
+    if (state.level >= LEVEL_LAST) {
+      openModal({
+        title: 'أتممتَ المسار',
+        sub: 'المستوى السادس — التمكين',
+        body: `<div class="big-result"><div class="b-ico">${icon('star')}</div><h3>ثبّتك الله</h3><p>وصلت إلى آخر المستويات. الآن ليس المطلوب مستوى جديدًا، بل ثباتًا وحسنَ عبادة.</p></div>
+          <p class="small muted center mt-12" style="line-height:2">﴿ فَاسْتَقِمْ كَمَا أُمِرْتَ ﴾</p>`,
+        actions: [{ label: 'اللهم أعنّي', gold: true }]
+      });
+      return;
+    }
+    const fromName = level().name;
+    const toLevel = LEVELS[state.level + 1];
+    state.level += 1;
+    state.levelStartedAt = todayKey();
+    const rec = state.days[todayKey()];
+    if (rec) {
+      rec.level = state.level;
+      rec.score = calcScore(rec).score;
+    }
+    save();
+    closeModal();
+    renderPath();
+    updateHeader();
+    buzz([20, 60, 20]);
+    const veil = openModal({
+      title: 'أهلًا بالمستوى ' + arNum(toLevel.id),
+      sub: toLevel.name + ' — ' + toLevel.subtitle,
+      body: `<div class="big-result"><div class="b-ico">${icon('sparkle')}</div><h3>${esc(toLevel.name)}</h3><p>${esc(toLevel.intro)}</p></div>
+        <div class="card gold-edge mt-16" style="box-shadow:none">
+          <p style="font-family:var(--display);font-size:18px;line-height:2;color:var(--gold-hi)">﴿ ${esc(toLevel.motto.text)} ﴾</p>
+          <p class="tiny muted" style="margin-top:4px">${esc(toLevel.motto.ref)}</p>
+        </div>
+        <p class="small muted center mt-12">انتقلت من «${esc(fromName)}» إلى «${esc(toLevel.name)}».<br>اللهم بارك، وأعنّا على ما بقي.</p>`,
+      actions: [{ label: 'ابدأ المستوى', gold: true, fn: () => { go('today', { noScroll: true }); } }]
+    });
+    setTimeout(() => celebrate(veil && veil.querySelector('.modal')), 120);
+  }
+
+  function guideModal() {
+    openModal({
+      title: 'كيف يعمل البرنامج؟',
+      sub: 'بضع قواعد تجعل الطريق واضحًا',
+      body: `<div class="info-list" style="gap:14px">
+        <div class="info-item">${icon('route')}<p><b>ستة مستويات متدرّجة.</b> تبدأ بالفرائض وورد صفحة، وتنتهي بقيام الليل وورد الجزئين، مع سنن ونوافذ ذكر وأخلاق.</p></div>
+        <div class="info-item">${icon('check')}<p><b>كل عمل له وزن.</b> تُحسب نسبة يومك من الأعمال المنجزة، والفرائض أعلاها وزنًا. اليوم يصير ناجحًا عند <b>${arNum(PROGRAM.dayThreshold * 100)}٪</b>.</p></div>
+        <div class="info-item">${icon('clock')}<p><b>الترقية:</b> بعد <b>${arNum(PROGRAM.minLevelDays)} يومًا</b> على الأقل في المستوى، وأن يكون أكثر أيامك ناجحًا (على الأقل ${pct(PROGRAM.successRatio)}٪ من آخر ٣٠ يومًا).</p></div>
+        <div class="info-item">${icon('book')}<p><b>القرآن والتدبّر:</b> يزيد الورد تدريجيًا، ويتغير التفسير مع المستوى: الجلالين، ثم المختصر، ثم السعدي.</p></div>
+        <div class="info-item">${icon('star')}<p><b>قيمة الأسبوع:</b> صفة واحدة تربيها كل أسبوع، مع تدريب عملي. يمكنك اختيار قيمة أخرى في أي وقت.</p></div>
+        <div class="info-item">${icon('notebook')}<p><b>الوقفة:</b> ثلاث أسئلة يومية، وسجلٌ خاص لا يراه أحد. حاسب نفسك قبل أن تُحاسب.</p></div>
+        <div class="info-item">${icon('shield')}<p><b>بياناتك عندك:</b> تُحفظ في هذا المتصفح فقط. صدّر نسخة احتياطية بين حين وآخر.</p></div>
+      </div>`,
+      actions: [{ label: 'فهمت', gold: true }]
+    });
+  }
+
+  function levelModal(i) {
+    const l = LEVELS[i];
+    const st = i < state.level ? 'قديم' : i === state.level ? 'مستواك الحالي' : 'سيأتي بعد الترقية';
+    openModal({
+      title: `المستوى ${arNum(l.id)} — ${l.name}`,
+      sub: l.subtitle + ' · ' + st,
+      body: `<div class="card gold-edge" style="box-shadow:none">
+          <p style="font-family:var(--display);font-size:19px;line-height:2;color:var(--gold-hi)">﴿ ${esc(l.motto.text)} ﴾</p>
+          <p class="tiny muted mt-4">${esc(l.motto.ref)}</p>
+        </div>
+        <p class="small muted mt-12" style="line-height:2">${esc(l.intro)}</p>
+        <div class="info-list">
+          <div class="info-item">${icon('book')}<p><b>ورد القرآن:</b> ${esc(l.quranGoal)}</p></div>
+          <div class="info-item">${icon('star')}<p><b>التدبّر:</b> ${esc(l.tadabburGoal)} — ${esc(l.tafsir)}</p></div>
+          <div class="info-item">${icon('check')}<p><b>أعماله:</b> ${arNum(taskListFor(l).length)} عملًا في ${arNum(l.groups.length)} أبواب</p></div>
+          ${l.read.map(r => `<div class="info-item">${icon('edit')}<p>${esc(r)}</p></div>`).join('')}
+        </div>
+        <p class="mt-12" style="font-family:var(--display);font-size:16px;line-height:2;color:var(--gold-hi)">${esc(l.advice)}</p>`,
+      actions: [{ label: 'حسنًا', gold: true }]
+    });
+  }
+
+  function valueModal() {
+    const wv = getWeeklyValue();
+    openModal({
+      title: 'قيمة الأسبوع',
+      sub: 'اختر صفةً واحدة تُربّي نفسك عليها هذا الأسبوع',
+      body: `<div class="levels-list" style="gap:7px">
+        ${VALUES.map(v => `<button type="button" class="level-item ${v.id === wv.value.id ? 'is-current' : ''}" data-pick-value="${v.id}" style="padding:11px 13px">
+          <span class="level-node" style="font-size:14px;font-family:var(--font);font-weight:700">${esc(v.title.slice(0, 2))}</span>
+          <span class="level-item-txt"><b>${esc(v.title)}</b><span>${esc(v.ayah)} — ${esc(v.ref)}</span></span>
+          ${v.id === wv.value.id ? `<span class="level-state">الحالية</span>` : ''}
+        </button>`).join('')}
+      </div>`,
+      actions: [{ label: 'إغلاق', ghost: true }]
+    });
+  }
+
+  /* ============================ التنبيهات ============================ */
+  function toast(message, opts) {
+    const o = opts || {};
+    const stack = $('#toastStack');
+    if (!stack) return;
+    const el = document.createElement('div');
+    el.className = 'toast ' + (o.type || '');
+    el.innerHTML = `${icon(o.icon || (o.type === 'bad' ? 'info' : 'sparkle'))}<div class="toast-txt">${o.title ? `<b>${esc(o.title)}</b>` : ''}<p>${esc(message)}</p></div>`;
+    stack.appendChild(el);
+    while (stack.children.length > 3) stack.firstElementChild.remove();
+    const remove = () => {
+      if (!el.isConnected) return;
+      el.classList.add('out');
+      setTimeout(() => el.remove(), 320);
+    };
+    el.addEventListener('click', remove);
+    setTimeout(remove, o.duration || 4600);
+  }
+
+  function notifyPermission() {
+    if (!('Notification' in window)) return 'unsupported';
+    return Notification.permission;
+  }
+
+  function requestNotifyPermission() {
+    if (!('Notification' in window)) return Promise.resolve(false);
+    if (Notification.permission === 'granted') return Promise.resolve(true);
+    return Notification.requestPermission().then(p => p === 'granted').catch(() => false);
+  }
+
+  async function showSystemNotification(title, body) {
+    const perm = notifyPermission();
+    if (perm !== 'granted') return false;
+    const opts = {
+      body: body, icon: 'icons/icon-192.png', badge: 'icons/favicon.png',
+      lang: 'ar', dir: 'rtl', tag: 'waqfa-reminder', data: { url: './' }
+    };
+    try {
+      if ('serviceWorker' in navigator) {
+        const reg = await navigator.serviceWorker.getRegistration();
+        if (reg && reg.showNotification) { await reg.showNotification(title, opts); return true; }
+      }
+    } catch (e) { /* تجاهل */ }
+    try { new Notification(title, opts); return true; } catch (e) { return false; }
+  }
+
+  function fireReminder(r) {
+    state.settings.fired[todayKey() + ':' + r.id] = 1;
+    save();
+    const q = QUOTES[dayOfYear(new Date()) % QUOTES.length];
+    const body = r.body || 'حان وقت وردك.';
+    showSystemNotification(`وقفة · ${r.title}`, body);
+    toast(`${body} ﴿ ${q.text} ﴾`, { title: r.title + ' — تذكير', icon: r.id === 'muhasabah' ? 'notebook' : 'bell', duration: 8000 });
+    buzz([12, 60, 12]);
+  }
+
+  function checkReminders(catchup) {
+    const now = new Date();
+    const hm = pad(now.getHours()) + ':' + pad(now.getMinutes());
+    const today = todayKey();
+    const enabled = state.settings.reminders.filter(r => r.enabled && r.time);
+    let firedAny = false;
+    enabled.forEach(r => {
+      let should = r.time === hm;
+      if (!should && catchup) {
+        const [h, m] = r.time.split(':').map(Number);
+        const t = new Date(); t.setHours(h, m, 0, 0);
+        const diff = (now - t) / 60000;
+        if (diff >= 0 && diff <= 4) should = true;
+      }
+      if (should && !state.settings.fired[today + ':' + r.id]) {
+        fireReminder(r);
+        firedAny = true;
+      }
+    });
+    if (firedAny) return true;
+    // تنظيف الإشعارات القديمة
+    const keys = Object.keys(state.settings.fired);
+    if (keys.length > 120) {
+      const keep = {};
+      keys.slice(-80).forEach(k => { keep[k] = 1; });
+      state.settings.fired = keep;
+      save();
+    }
+    return false;
+  }
+
+  /* ============================ بيانات ============================ */
+  function exportData() {
+    try {
+      const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'waqfa-' + todayKey() + '.json';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => { a.remove(); URL.revokeObjectURL(url); }, 500);
+      toast('صُدّرت نسخة احتياطية من بياناتك.', { title: 'تمّ', type: 'good', icon: 'download' });
+    } catch (e) {
+      toast('تعذّر التصدير على هذا المتصفح.', { type: 'bad' });
+    }
+  }
+
+  function importData(file) {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const data = JSON.parse(String(reader.result));
+        if (!data || typeof data !== 'object' || !data.days || typeof data.days !== 'object') throw new Error('bad');
+        confirmModal({
+          title: 'استيراد البيانات',
+          sub: 'سيُستبدل سجلك الحالي بالنسخة المستوردة.',
+          body: `<p class="small muted">النسخة تحتوي على <b>${arNum(Object.keys(data.days).length)}</b> يومًا مسجّلًا، والمستوى <b>${arNum((Number(data.level) || 0) + 1)}</b>.</p>`,
+          confirmText: 'استورد',
+          onConfirm: () => {
+            const d = defaultState();
+            const merged = Object.assign(d, data);
+            merged.profile = Object.assign(d.profile, data.profile || {});
+            merged.settings = Object.assign(d.settings, data.settings || {});
+            merged.settings.reminders = Array.isArray(merged.settings.reminders) && merged.settings.reminders.length ? merged.settings.reminders : d.settings.reminders;
+            merged.level = clamp(Number(merged.level) || 0, 0, LEVEL_LAST);
+            state = merged;
+            ensureScores();
+            save();
+            applyTheme();
+            renderView(currentView);
+            updateHeader();
+            toast('استُعيدت بياناتك بنجاح.', { type: 'good', title: 'تمّ' });
+          }
+        });
+      } catch (e) {
+        toast('الملف غير صالح. اختر نسخة وقفة الصحيحة.', { type: 'bad', title: 'خطأ' });
+      }
+    };
+    reader.readAsText(file);
+  }
+
+  function resetAll() {
+    confirmModal({
+      title: 'تصفير كل البيانات',
+      sub: 'سيُمحى كل سجلك: الأيام، الملاحظات، المستوى، التذكيرات.',
+      body: `<p class="small" style="color:var(--danger)">لا يمكن التراجع. صدّر نسخة احتياطية أولًا إن أردت.</p>`,
+      confirmText: 'امحُ الكل',
+      danger: true,
+      onConfirm: () => {
+        try { localStorage.removeItem(STORE_KEY); } catch (e) {}
+        state = defaultState();
+        applyTheme();
+        updateHeader();
+        $('#onboarding').hidden = true;
+        go('today', { noScroll: true });
+        renderOnboarding();
+      }
+    });
+  }
+
+  function ensureScores() {
+    Object.keys(state.days).forEach(k => {
+      const rec = state.days[k];
+      if (!rec || typeof rec !== 'object') { delete state.days[k]; return; }
+      if (typeof rec.level !== 'number' || isNaN(rec.level)) rec.level = state.level;
+      rec.v = rec.v && typeof rec.v === 'object' ? rec.v : {};
+      rec.score = calcScore(rec).score;
+    });
+  }
+
+  function applyTheme() {
+    const t = state.settings.theme === 'light' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', t);
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', t === 'light' ? '#F7F2E7' : '#07130F');
+  }
+
+  /* ============================ السبحة ============================ */
+  function tapTasbih() {
+    const { p, count } = getTasbih();
+    if (count >= p.target) {
+      toast('بلغتَ هدف الورد. اضغط «إعادة» لتبدأ من جديد.', { icon: 'beads', title: 'تمّ' });
+      return;
+    }
+    const next = count + 1;
+    state.tasbih.count = next;
+    save();
+    updateTasbihUI();
+    buzz(next >= p.target ? [15, 50, 15, 50, 15] : 8);
+    if (next >= p.target) {
+      toast(`أتممتَ ${arNum(p.target)} من «${p.phrase}» — تقبّل الله.`, { title: 'تمّ الورد', type: 'good', icon: 'sparkle' });
+    }
+  }
+
+  function setTasbihPreset(id) {
+    const p = TASBIH_PRESETS.find(x => x.id === id);
+    if (!p) return;
+    state.tasbih = { preset: id, count: 0 };
+    save();
+    renderWird();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  /* ============================ الأحداث ============================ */
+  let inputSaveTimer = null;
+
+  function handleFieldInput(el) {
+    const field = el.getAttribute('data-field');
+    if (!field) return;
+    const val = el.value;
+    const rec = ensureDay();
+    if (field === 'tad-ayah') rec.tadabbur.ayah = val;
+    else if (field === 'tad-text') rec.tadabbur.text = val;
+    else if (field === 'j-nima') rec.muhasabah.nima = val;
+    else if (field === 'j-istighfar') rec.muhasabah.istighfar = val;
+    else if (field === 'j-ghad') rec.muhasabah.ghad = val;
+    else if (field === 'j-note') rec.note = val;
+    else if (field === 'profile-name') { state.profile.name = val; save(); updateHeader(); return; }
+
+    rec.updated = Date.now();
+    rec.score = calcScore(rec).score;
+    const hint = document.querySelector(`[data-save-hint="${field.indexOf('tad') === 0 ? 'tad' : field.indexOf('j-') === 0 ? 'journal' : ''}"]`);
+    if (hint) { hint.classList.remove('saved'); hint.innerHTML = icon('sync') + ' يُحفظ…'; }
+    clearTimeout(inputSaveTimer);
+    inputSaveTimer = setTimeout(() => {
+      rec.score = calcScore(rec).score;
+      save();
+      if (hint) { hint.classList.add('saved'); hint.innerHTML = icon('check') + ' حُفظ'; }
+      updateHeader();
+    }, 550);
+  }
+
+  function bindGlobal() {
+    // التنقل
+    const tabbar = $('#tabbar');
+    tabbar.addEventListener('click', e => {
+      const btn = e.target.closest('[data-go]');
+      if (btn) go(btn.getAttribute('data-go'));
+    });
+
+    // نقرات عامة
+    document.addEventListener('click', e => {
+      const goBtn = e.target.closest('[data-go]');
+      if (goBtn && !goBtn.closest('#tabbar')) { go(goBtn.getAttribute('data-go')); return; }
+      const actEl = e.target.closest('[data-act]');
+      if (!actEl) {
+        const row = e.target.closest('.task');
+        if (row && !e.target.closest('.chip') && !e.target.closest('button')) {
+          toggleTask(row.getAttribute('data-task'));
+          return;
+        }
+        const pick = e.target.closest('[data-pick-value]');
+        if (pick) {
+          const id = pick.getAttribute('data-pick-value');
+          state.settings.valueOverride = { week: getWeeklyValue().weekIndex, id: id };
+          save();
+          closeModal();
+          renderView(currentView);
+          toast('اختَرت قيمة هذا الأسبوع: ' + (VALUES.find(v => v.id === id) || {}).title, { type: 'good', icon: 'star' });
+        }
+        return;
+      }
+      const act = actEl.getAttribute('data-act');
+      switch (act) {
+        case 'toggle-task': toggleTask(actEl.getAttribute('data-task')); break;
+        case 'set-task': setTask(actEl.getAttribute('data-task'), actEl.getAttribute('data-val')); break;
+        case 'change-value': valueModal(); break;
+        case 'promote': promote(); break;
+        case 'level-info': levelModal(Number(actEl.getAttribute('data-level'))); break;
+        case 'open-guide': guideModal(); break;
+        case 'tasbih': tapTasbih(); break;
+        case 'tasbih-reset':
+          state.tasbih.count = 0; save(); updateTasbihUI();
+          toast('أُعيدت السبحة إلى الصفر.', { icon: 'refresh' });
+          break;
+        case 'tasbih-preset': setTasbihPreset(actEl.getAttribute('data-preset')); break;
+        case 'theme':
+          state.settings.theme = actEl.getAttribute('data-theme-set') === 'light' ? 'light' : 'dark';
+          save(); applyTheme(); renderView('settings');
+          break;
+        case 'enable-notify': enableNotifications(); break;
+        case 'test-notify':
+          showSystemNotification('وقفة · تذكير تجريبي', 'حَاسِبُوا أَنْفُسَكُمْ قَبْلَ أَنْ تُحَاسَبُوا').then(ok => {
+            if (!ok) toast('لم نتمكن من إظهار إشعار النظام. تأكد من الإذن.', { type: 'bad' });
+          });
+          toast('هذا تذكيرٌ تجريبي — تذكّر وردك.', { title: 'تذكير', icon: 'bell' });
+          break;
+        case 'add-reminder': addReminder(); break;
+        case 'del-reminder': deleteReminder(actEl.getAttribute('data-id')); break;
+        case 'export': exportData(); break;
+        case 'import': $('#importFile').click(); break;
+        case 'reset': resetAll(); break;
+        case 'install': installApp(); break;
+        case 'start-program': startProgram(); break;
+        case 'close-onb': break;
+      }
+    });
+
+    // الحقول
+    document.addEventListener('input', e => {
+      const el = e.target;
+      if (el.matches('[data-field]')) handleFieldInput(el);
+    });
+
+    document.addEventListener('change', e => {
+      const el = e.target;
+      if (el.matches('[data-rem-toggle]')) {
+        const r = state.settings.reminders.find(x => x.id === el.getAttribute('data-rem-toggle'));
+        if (r) { r.enabled = el.checked; save(); }
+        if (el.checked && notifyPermission() !== 'granted') {
+          toast('التذكير مفعّل داخل التطبيق. فعّل إشعارات النظام من الزر أعلاه.', { icon: 'bell' });
+        }
+      }
+      if (el.matches('[data-rem-time]')) {
+        const r = state.settings.reminders.find(x => x.id === el.getAttribute('data-rem-time'));
+        if (r) {
+          r.time = el.value;
+          delete state.settings.fired[todayKey() + ':' + r.id];
+          save();
+          toast('حُفظ وقت التذكير.', { icon: 'clock' });
+        }
+      }
+      if (el.id === 'importFile' && el.files && el.files[0]) {
+        importData(el.files[0]);
+        el.value = '';
+      }
+      if (el.id === 'levelSelect') {
+        const i = clamp(Number(el.value) || 0, 0, LEVEL_LAST);
+        if (i === state.level) return;
+        confirmModal({
+          title: 'تغيير المستوى',
+          sub: 'إلى المستوى ' + LEVELS[i].name,
+          body: '<p class="small muted">سيبدأ عدّ المستوى من اليوم. لن تُحذف سجلاتك السابقة.</p>',
+          confirmText: 'انتقل',
+          onConfirm: () => {
+            state.level = i;
+            state.levelStartedAt = todayKey();
+            const rec = state.days[todayKey()];
+            if (rec) { rec.level = i; rec.score = calcScore(rec).score; }
+            save(); renderView('settings'); updateHeader();
+            toast('بدأ المستوى ' + LEVELS[i].name + '.', { type: 'good', icon: 'route' });
+          }
+        });
+        el.value = String(state.level);
+      }
+    });
+
+    document.addEventListener('keydown', e => {
+      if (e.target && e.target.matches('textarea') && e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+        e.preventDefault();
+        save();
+        toast('حُفظت وقفتك.', { type: 'good', icon: 'check', duration: 2400 });
+      }
+    });
+
+    window.addEventListener('beforeinstallprompt', e => {
+      e.preventDefault();
+      deferredInstall = e;
+      if (currentView === 'settings') renderView('settings');
+    });
+    window.addEventListener('appinstalled', () => {
+      deferredInstall = null;
+      toast('ثُبّت التطبيق. تجده على شاشتك الرئيسية.', { type: 'good', title: 'تمّ' });
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') checkReminders(true);
+    });
+
+    // تغيّر اليوم
+    let lastDay = todayKey();
+    setInterval(() => {
+      const now = todayKey();
+      if (now !== lastDay) {
+        lastDay = now;
+        updateHeader();
+        if (currentView === 'today' || currentView === 'path' || currentView === 'journal') renderView(currentView);
+        toast('يومٌ جديد — جدّد النية.', { title: weekdayName(new Date()), icon: 'sun' });
+      }
+      checkReminders(false);
+    }, 30000);
+  }
+
+  function enableNotifications() {
+    if (!('Notification' in window)) {
+      toast('متصفحك لا يدعم الإشعارات. ستبقى التذكيرات داخل التطبيق.', { type: 'bad' });
+      return;
+    }
+    requestNotifyPermission().then(ok => {
+      state.settings.notify = ok;
+      save();
+      renderView('settings');
+      if (ok) {
+        toast('الإشعارات مفعّلة. سنُذكّرك بلطف.', { type: 'good', title: 'تمّ', icon: 'bell' });
+        showSystemNotification('وقفة · تم تمكين التذكيرات', 'حَاسِبُوا أَنْفُسَكُمْ قَبْلَ أَنْ تُحَاسَبُوا').catch(() => {});
+      } else {
+        toast('لم يُسمح بالإشعارات. ستبقى التذكيرات ظاهرة داخل التطبيق.', { type: 'bad' });
+      }
+    });
+  }
+
+  function addReminder() {
+    state.settings.reminders.push({
+      id: 'r' + Date.now(),
+      time: '20:00',
+      title: 'تذكير جديد',
+      body: 'وقفة قصيرة مع نفسك.',
+      enabled: true
+    });
+    save();
+    renderView('settings');
+    toast('أُضيف تذكير. عدّل وقته ونصّه.', { icon: 'bell' });
+  }
+
+  function deleteReminder(id) {
+    state.settings.reminders = state.settings.reminders.filter(r => r.id !== id);
+    save();
+    renderView('settings');
+  }
+
+  function installApp() {
+    if (!deferredInstall) {
+      toast('افتح قائمة المتصفح واختر «إضافة إلى الشاشة الرئيسية».', { title: 'تثبيت التطبيق', icon: 'download', duration: 7000 });
+      return;
+    }
+    deferredInstall.prompt();
+    deferredInstall.userChoice.then(choice => {
+      if (choice && choice.outcome === 'accepted') toast('جارٍ التثبيت…', { icon: 'download' });
+      deferredInstall = null;
+    });
+  }
+
+  /* ============================ بدء التشغيل ============================ */
+  function registerSW() {
+    if (!('serviceWorker' in navigator)) return;
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('sw.js').catch(() => { /* يعمل التطبيق دون اتصال بلا SW أيضًا */ });
+    });
+  }
+
+  function init() {
+    loadState();
+    ensureScores();
+    applyTheme();
+    bindGlobal();
+
+    const firstRun = !state.profile.onboarded;
+    if (firstRun) {
+      renderView('today');
+      renderOnboarding();
+      $('#app').setAttribute('aria-hidden', 'false');
+    } else {
+      $('#onboarding').hidden = true;
+      const initial = (location.hash || '').replace('#', '');
+      go(['today', 'path', 'wird', 'journal', 'settings'].includes(initial) ? initial : 'today', { noScroll: true });
+    }
+    updateHeader();
+    registerSW();
+
+    window.addEventListener('hashchange', () => {
+      if (!state.profile.onboarded) return;
+      const v = (location.hash || '').replace('#', '');
+      const target = ['today', 'path', 'wird', 'journal', 'settings'].includes(v) ? v : 'today';
+      if (target !== currentView) go(target);
+    });
+
+    // فحص التذكيرات عند البدء (استدراك ما فات خلال ٤ دقائق)
+    setTimeout(() => checkReminders(true), 2500);
+
+    // احتفال خفيف عند إتمام اليوم
+    let celebrated = false;
+    const checkDay = setInterval(() => {
+      if (firstRun || celebrated) return;
+      if (todayComplete()) {
+        celebrated = true;
+        if (currentView === 'today') {
+          toast('أتممتَ أعمال اليوم. تقبّل الله منك، وثبّتك.', { title: 'يومٌ ناجح', type: 'good', icon: 'sparkle', duration: 6000 });
+        }
+        clearInterval(checkDay);
+      }
+    }, 20000);
+
+    // تحديث التهجئة إن تغيّر النظام
+    window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').addEventListener &&
+      window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => {});
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();

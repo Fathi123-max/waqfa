@@ -540,14 +540,16 @@ fieldset { border: 0; padding: 0; margin: 0; }
   padding: 6px 8px; font-size: 12.5px; color: var(--text); width: 104px; text-align: center;
   font-variant-numeric: tabular-nums; color-scheme: dark; direction: ltr;
 }
-.timeinput::-webkit-datetime-edit { text-align: center; padding: 0; }
+select.timeinput { appearance: none; -webkit-appearance: none; cursor: pointer; padding: 6px 20px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23D9B77B' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: right 7px center; background-size: 9px; }
+[data-theme='light'] select.timeinput { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%239A722F' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); }
 [data-theme='light'] .timeinput { color-scheme: light; }
-.timeinput::-webkit-calendar-picker-indicator { opacity: .45; cursor: pointer; }
 .reminder-row { display: flex; align-items: center; gap: 10px; padding: 11px 0; border-bottom: 1px solid var(--line-soft); }
 .reminder-row:last-child { border-bottom: 0; }
 .reminder-row .r-txt { flex: 1; min-width: 0; }
 .reminder-row .r-txt b { display: block; font-size: 12.5px; }
-.reminder-row .r-txt span { font-size: 9.5px; color: var(--faint); display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.reminder-row .r-txt span { font-size: 10.5px; color: var(--muted); display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .r-del { color: var(--faint); width: 30px; height: 30px; border-radius: 9px; display: grid; place-content: center; flex: none; }
 .r-del:hover { color: var(--danger); background: var(--danger-dim); }
 .r-del .ico { width: 15px; height: 15px; }
@@ -596,18 +598,18 @@ fieldset { border: 0; padding: 0; margin: 0; }
 .toast {
   pointer-events: auto; display: flex; align-items: flex-start; gap: 9px;
   max-width: 430px; width: 100%; padding: 12px 15px;
-  background: color-mix(in srgb, var(--card-2) 96%, transparent);
+  background: var(--card-2);
   border: 1px solid var(--line); border-radius: 15px;
   box-shadow: 0 20px 40px -20px rgba(0,0,0,.8);
-  font-size: 12.5px; line-height: 1.7; color: var(--text);
+  font-size: 13px; line-height: 1.7; color: var(--text);
   animation: toastIn .45s var(--ease) both;
 }
 .toast.out { animation: toastOut .3s var(--ease) both; }
 .toast .ico { color: var(--gold); flex: none; margin-top: 2px; }
 .toast.good .ico { color: var(--green); }
 .toast.bad .ico { color: var(--danger); }
-.toast b { display: block; font-size: 12.5px; margin-bottom: 1px; }
-.toast p { color: var(--muted); font-size: 11.5px; }
+.toast b { display: block; font-size: 13px; margin-bottom: 1px; }
+.toast p { color: var(--muted); font-size: 12px; }
 @keyframes toastIn { from { opacity: 0; transform: translateY(14px) scale(.98); } to { opacity: 1; transform: none; } }
 @keyframes toastOut { to { opacity: 0; transform: translateY(10px) scale(.98); } }
 @media (min-width: 720px) { .toast-stack { bottom: 100px; } }

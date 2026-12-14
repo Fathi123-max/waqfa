@@ -16,6 +16,21 @@
   const icon = (name, cls) => `<svg class="ico ${cls || ''}" aria-hidden="true"><use href="#i-${name}"></use></svg>`;
   const clamp = (n, a, b) => Math.min(b, Math.max(a, n));
   const numPct = p => Math.round(clamp(Number(p) || 0, 0, 1) * 100) + '%';
+  const timeLabel = t => {
+    const match = /^(\d{1,2}):(\d{2})$/.exec(String(t || '').slice(0, 5));
+    const h = clamp(match ? Number(match[1]) : 5, 0, 23);
+    const m = clamp(match ? Number(match[2]) : 0, 0, 59);
+    const h12 = h % 12 === 0 ? 12 : h % 12;
+    return arNum(h12) + ':' + arNum(pad(m)) + ' ' + (h < 12 ? 'ص' : 'م');
+  };
+  function reminderTimeOptions(selected) {
+    const list = [];
+    for (let h = 0; h < 24; h++) for (const m of [0, 15, 30, 45]) list.push(pad(h) + ':' + pad(m));
+    const raw = String(selected || '05:00').slice(0, 5);
+    const s = /^\d{2}:\d{2}$/.test(raw) ? raw : '05:00';
+    if (!list.includes(s)) { list.push(s); list.sort(); }
+    return list.map(v => `<option value="${esc(v)}"${v === s ? ' selected' : ''}>${esc(timeLabel(v))}</option>`).join('');
+  }
   // الاهتزاز قد يُحجب في بعض السياقات؛ نتجاهل الخطأ بهدوء
   const buzz = pattern => { try { if (navigator.vibrate) navigator.vibrate(pattern); } catch (e) { /* تجاهل */ } };
 
@@ -73,6 +88,18 @@
   let deferredInstall = null;
   let storageBroken = false;
 
+  function sanitizeReminders(list) {
+    if (!Array.isArray(list)) return DEFAULT_REMINDERS.map(r => Object.assign({}, r));
+    const out = list.filter(r => r && typeof r === 'object').map((r, i) => ({
+      id: String(r.id || 'r' + i).replace(/[^\w-]/g, '').slice(0, 40) || 'r' + i,
+      time: /^([01]\d|2[0-3]):[0-5]\d$/.test(String(r.time)) ? String(r.time) : '05:00',
+      title: String(r.title || 'تذكير').slice(0, 60),
+      body: String(r.body || '').slice(0, 160),
+      enabled: r.enabled !== false
+    }));
+    return out.length ? out : DEFAULT_REMINDERS.map(r => Object.assign({}, r));
+  }
+
   function loadState() {
     try {
       const raw = localStorage.getItem(STORE_KEY);
@@ -82,9 +109,7 @@
       state = Object.assign(d, p);
       state.profile = Object.assign(d.profile, p.profile || {});
       state.settings = Object.assign(d.settings, p.settings || {});
-      if (!Array.isArray(state.settings.reminders) || !state.settings.reminders.length) {
-        state.settings.reminders = DEFAULT_REMINDERS.map(r => Object.assign({}, r));
-      }
+      state.settings.reminders = sanitizeReminders(state.settings.reminders);
       state.settings.fired = state.settings.fired && typeof state.settings.fired === 'object' ? state.settings.fired : {};
       state.days = p.days && typeof p.days === 'object' ? p.days : {};
       state.tasbih = Object.assign(d.tasbih, p.tasbih || {});
@@ -608,7 +633,7 @@
           <circle class="br" cx="100" cy="100" r="${R}" stroke-dasharray="${C.toFixed(1)}" stroke-dashoffset="${(C * (1 - pRatio)).toFixed(1)}"/>
         </svg>
         <b data-tasbih-count>${arNum(count)}</b>
-        <small>من ${arNum(p.target)} — اضغط للتسبيح</small>
+        <small data-tasbih-hint>${count >= p.target ? 'أتممتَ الورد — اضغط «إعادة»' : `من ${arNum(p.target)} — اضغط للتسبيح`}</small>
       </button>
       <div class="tasbih-complete" data-tasbih-done>${count >= p.target ? 'تمّ وردك، تقبّل الله' : ''}</div>
       <div class="row-between mt-8" style="padding-inline:2px">
@@ -670,6 +695,8 @@
     if (br) br.style.strokeDashoffset = String(C * (1 - ratio));
     const done = $('#view-wird [data-tasbih-done]');
     if (done) done.textContent = count >= p.target ? 'تمّ وردك، تقبّل الله' : '';
+    const hint = $('#view-wird [data-tasbih-hint]');
+    if (hint) hint.textContent = count >= p.target ? 'أتممتَ الورد — اضغط «إعادة»' : `من ${arNum(p.target)} — اضغط للتسبيح`;
     const tap = $('#view-wird .tasbih-tap');
     if (tap) {
       tap.classList.remove('bump');
@@ -846,7 +873,7 @@
         </div>
         <div class="mt-8">
           ${state.settings.reminders.map(r => `<div class="reminder-row">
-            <input type="time" class="timeinput" value="${esc(r.time)}" data-rem-time="${esc(r.id)}" aria-label="وقت تذكير ${esc(r.title)}" />
+            <select class="timeinput" data-rem-time="${esc(r.id)}" aria-label="وقت تذكير ${esc(r.title)}">${reminderTimeOptions(r.time)}</select>
             <span class="r-txt"><b>${esc(r.title)}</b><span>${esc(r.body)}</span></span>
             <label class="switch" title="تشغيل/إيقاف">
               <input type="checkbox" data-rem-toggle="${esc(r.id)}" ${r.enabled ? 'checked' : ''} aria-label="تشغيل تذكير ${esc(r.title)}" />
@@ -1295,7 +1322,7 @@
             const merged = Object.assign(d, data);
             merged.profile = Object.assign(d.profile, data.profile || {});
             merged.settings = Object.assign(d.settings, data.settings || {});
-            merged.settings.reminders = Array.isArray(merged.settings.reminders) && merged.settings.reminders.length ? merged.settings.reminders : d.settings.reminders;
+            merged.settings.reminders = sanitizeReminders(merged.settings.reminders);
             merged.level = clamp(Number(merged.level) || 0, 0, LEVEL_LAST);
             state = merged;
             ensureScores();

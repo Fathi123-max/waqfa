@@ -1,5 +1,5 @@
 /* وَقْفَة — Service Worker */
-const VERSION = 'waqfa-v1.0.2';
+const VERSION = 'waqfa-v1.2.0';
 const SHELL = [
   './',
   './index.html',

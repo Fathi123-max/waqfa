@@ -118,7 +118,7 @@
       },
       tasbih: { preset: 'subhan', count: 0, rounds: 0, totalToday: 0, totalAll: 0, lastDay: '', counts: {}, day: todayKey(), dayCounts: {} },
       quran: { page: 1, dayKey: todayKey(), dayStartPage: 1 },
-      meta: { installDismissed: false, lastExport: null, lastExportAt: '' },
+      meta: { installDismissed: false, lastExport: null, lastExportAt: '', lastAutoBackup: '' },
       _undo: null,
       _journalQuery: ''
     };
@@ -172,6 +172,7 @@
         ? { lat: Number(loc.lat), lng: Number(loc.lng) } : null;
       state.level = clamp(Number(state.level) || 0, 0, LEVEL_LAST);
       state.meta = Object.assign(d.meta, p.meta || {});
+      if (!state.meta.lastAutoBackup) state.meta.lastAutoBackup = '';
       if (state.meta.lastExport && isNaN(parseKey(state.meta.lastExport))) state.meta.lastExport = null;
       if (state.meta.lastExportAt && isNaN(Date.parse(state.meta.lastExportAt))) state.meta.lastExportAt = '';
       if (!state.profile.started || isNaN(parseKey(state.profile.started))) state.profile.started = todayKey();
@@ -179,6 +180,45 @@
     } catch (e) {
       console.warn('تعذّر تحميل البيانات', e);
     }
+  }
+
+  const BACKUP_STORE_KEY = 'waqfa.backups.v1';
+  function loadLocalBackups() {
+    try {
+      const raw = localStorage.getItem(BACKUP_STORE_KEY);
+      const arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? arr : [];
+    } catch (e) { return []; }
+  }
+  let backupStorageWarned = false;
+  function saveLocalBackups(list) {
+    try {
+      localStorage.setItem(BACKUP_STORE_KEY, JSON.stringify(list));
+      backupStorageWarned = false;
+      return true;
+    } catch (e) {
+      const isQuota = !!e && (e.name === 'QuotaExceededError' || e.code === 22 || e.code === 1014);
+      if (!isQuota) console.warn('تعذّر حفظ النسخة الاحتياطية المحلية', e);
+      if (!backupStorageWarned) {
+        backupStorageWarned = true;
+        if (isQuota) {
+          toast('لم تُحفظ النسخة الاحتياطية لأن مساحة التخزين ممتلئة. احذف نسخًا قديمة ثم حاول مرة أخرى.', { title: 'تنبيه', type: 'bad', icon: 'shield', duration: 7000 });
+        } else {
+          toast('لم تُحفظ النسخة الاحتياطية بسبب خطأ غير متوقع. حاول مرة أخرى.', { title: 'تنبيه', type: 'bad', icon: 'shield', duration: 7000 });
+        }
+      }
+      return false;
+    }
+  }
+  function createLocalBackup(reason) {
+    try {
+      const list = loadLocalBackups();
+      const snap = { id: 'b' + Date.now(), reason: String(reason || 'auto'), createdAt: new Date().toISOString(), state: JSON.parse(JSON.stringify(state)) };
+      list.unshift(snap);
+      while (list.length > 6) list.pop();
+      if (!saveLocalBackups(list)) return null;
+      return snap;
+    } catch (e) { return null; }
   }
 
   function save() {
@@ -193,6 +233,14 @@
     try {
       const ch = window._waqfaChan;
       if (ch) ch.postMessage({ tasbih: state.tasbih });
+    } catch (e) { /* تجاهل */ }
+    // نسخة احتياطية تلقائية مرة في اليوم (محليًا فقط)
+    try {
+      if (!state.meta || typeof state.meta !== 'object') state.meta = {};
+      if (state.meta.lastAutoBackup !== todayKey() && Object.keys(state.days || {}).length > 0) {
+        if (createLocalBackup('auto')) state.meta.lastAutoBackup = todayKey();
+        localStorage.setItem(STORE_KEY, JSON.stringify(state));
+      }
     } catch (e) { /* تجاهل */ }
   }
 
@@ -1455,6 +1503,71 @@
     return `<p class="tiny muted mt-8">آخر نسخة احتياطية: ${esc(gregorianDate(parseKey(last)))}</p>`;
   }
 
+  const BACKUP_REASON_LABEL = { auto: 'تلقائية', 'pre-import': 'قبل استيراد', 'pre-reset': 'قبل تصفير', 'pre-restore': 'قبل استعادة', export: 'عند التصدير', manual: 'يدوية' };
+  function localBackupsHTML() {
+    const list = loadLocalBackups();
+    if (!list.length) return `<p class="tiny muted mt-8">لا توجد نسخ احتياطية محلية بعد. تُنشأ تلقائيًا مرة في اليوم، وأيضًا قبل أي استيراد أو تصفير.</p>
+      <div class="btn-row mt-8">
+        <button type="button" class="btn btn-sm btn-ghost" data-act="create-local-backup">${icon('download')} نسخة محلية الآن</button>
+      </div>`;
+    return `<div class="mt-8" style="display:flex;flex-direction:column;gap:6px">
+      ${list.map(b => {
+        const label = BACKUP_REASON_LABEL[b.reason] || b.reason;
+        const when = b.createdAt ? new Date(b.createdAt) : null;
+        const whenStr = when ? esc(gregorianDate(when)) + ' · ' + esc(pad(when.getHours()) + ':' + pad(when.getMinutes())) : '';
+        const days = b.state && b.state.days ? Object.keys(b.state.days).length : 0;
+        const lvl = b.state ? (Number(b.state.level) || 0) + 1 : '';
+        return `<div class="reminder-row" style="align-items:center">
+          <span class="r-txt"><b>${esc(label)}</b><span>${esc(whenStr)} — ${arNum(days)} يومًا · مستوى ${arNum(lvl)}</span></span>
+          <button type="button" class="btn btn-sm btn-ghost" data-act="restore-backup" data-id="${esc(b.id)}">استعادة</button>
+        </div>`;
+      }).join('')}
+    </div>
+    <div class="btn-row mt-8">
+      <button type="button" class="btn btn-sm btn-ghost" data-act="create-local-backup">${icon('download')} نسخة محلية الآن</button>
+      <button type="button" class="btn btn-sm btn-danger" data-act="clear-local-backups">${icon('trash')} حذف النسخ</button>
+    </div>`;
+  }
+  function restoreLocalBackup(id) {
+    const list = loadLocalBackups();
+    const b = list.find(x => x.id === id);
+    if (!b || !b.state) { toast('النسخة غير موجودة.', { type: 'bad' }); return; }
+    confirmModal({
+      title: 'استعادة النسخة الاحتياطية',
+      sub: 'سيُستبدل سجلك الحالي بالنسخة المختارة. تُحفظ نسخة من السجل الحالي قبل الاستعادة.',
+      body: `<p class="small muted">النسخة: <b>${esc(BACKUP_REASON_LABEL[b.reason] || b.reason)}</b> — ${arNum(b.state.days ? Object.keys(b.state.days).length : 0)} يومًا — مستوى ${arNum((Number(b.state.level) || 0) + 1)}.</p>`,
+      confirmText: 'استعد',
+      onConfirm: () => {
+        createLocalBackup('pre-restore');
+        const d = defaultState();
+        const merged = Object.assign(d, b.state);
+        merged.profile = Object.assign(d.profile, b.state.profile || {});
+        merged.settings = Object.assign(d.settings, b.state.settings || {});
+        merged.settings.reminders = sanitizeReminders(merged.settings.reminders);
+        if (merged.settings.digits !== 'western' && merged.settings.digits !== 'arabic') merged.settings.digits = 'arabic';
+        if (merged.settings.asrMadhab !== 'hanafi') merged.settings.asrMadhab = 'shafi';
+        if (merged.settings.pinHash && typeof merged.settings.pinHash !== 'string') merged.settings.pinHash = null;
+        const mloc = merged.settings.location;
+        merged.settings.location = mloc && isFinite(Number(mloc.lat)) && isFinite(Number(mloc.lng)) && Math.abs(Number(mloc.lat)) <= 90 && Math.abs(Number(mloc.lng)) <= 180
+          ? { lat: Number(mloc.lat), lng: Number(mloc.lng) } : null;
+        if (!merged.quran || typeof merged.quran !== 'object') merged.quran = { page: 1, dayKey: todayKey(), dayStartPage: 1 };
+        merged.quran.page = clamp(Math.round(Number(merged.quran.page) || 1), 1, 604);
+        merged.quran.dayStartPage = clamp(Math.round(Number(merged.quran.dayStartPage) || merged.quran.page), 1, 604);
+        if (!merged.tasbih || typeof merged.tasbih !== 'object') merged.tasbih = { preset: 'subhan', count: 0, counts: {}, dayCounts: {}, day: todayKey() };
+        if (!merged.tasbih.counts || typeof merged.tasbih.counts !== 'object') merged.tasbih.counts = {};
+        if (!merged.tasbih.dayCounts || typeof merged.tasbih.dayCounts !== 'object') merged.tasbih.dayCounts = {};
+        merged.level = clamp(Number(merged.level) || 0, 0, LEVEL_LAST);
+        state = merged;
+        ensureScores();
+        save();
+        applyTheme();
+        renderView(currentView);
+        updateHeader();
+        toast('استُعيدت النسخة بنجاح.', { type: 'good', title: 'تمّ' });
+      }
+    });
+  }
+
   function useMyLocation() {
     if (!('geolocation' in navigator)) { toast('المتصفح لا يدعم تحديد الموقع هنا.', { type: 'bad', title: 'تعذّر' }); return; }
     toast('جارٍ تحديد موقعك على جهازك…', { icon: 'mosque' });
@@ -1671,6 +1784,12 @@
           <button type="button" class="btn btn-sm btn-danger" data-act="reset">${icon('trash')} تصفير</button>
         </div>
         <input type="file" id="importFile" accept="application/json,.json" class="hidden" />
+
+        <div class="mt-16">
+          <span class="label">نسخ احتياطية محلية (تلقائية)</span>
+          <p class="tiny muted" style="margin-top:4px;line-height:1.9">تُحفظ في هذا الجهاز فقط، وتُنشأ تلقائيًا مرة في اليوم، وأيضًا قبل أي استيراد أو تصفير أو استعادة. استعدها بضغطة واحدة.</p>
+          ${localBackupsHTML()}
+        </div>
       </section>
 
       <section class="card section">
@@ -2211,6 +2330,7 @@
           body: `<p class="small muted">النسخة تحتوي على <b>${arNum(Object.keys(data.days).length)}</b> يومًا مسجّلًا، والمستوى <b>${arNum((Number(data.level) || 0) + 1)}</b>.</p>`,
           confirmText: 'استورد',
           onConfirm: () => {
+            createLocalBackup('pre-import');
             const d = defaultState();
             const merged = Object.assign(d, data);
             merged.profile = Object.assign(d.profile, data.profile || {});
@@ -2253,6 +2373,7 @@
       confirmText: 'امحُ الكل',
       danger: true,
       onConfirm: () => {
+        createLocalBackup('pre-reset');
         try { localStorage.removeItem(STORE_KEY); } catch (e) {}
         setUnlocked(false);
         state = defaultState();
@@ -2563,6 +2684,28 @@
         case 'del-reminder': deleteReminder(actEl.getAttribute('data-id')); break;
         case 'export': exportData(); break;
         case 'export-csv': exportCSV(); break;
+        case 'create-local-backup': {
+          const snap = createLocalBackup('manual');
+          if (currentView === 'settings') renderView('settings');
+          if (snap) toast('حُفظت نسخة احتياطية محلية.', { type: 'good', icon: 'shield', title: 'تمّ' });
+          break;
+        }
+        case 'restore-backup':
+          restoreLocalBackup(actEl.getAttribute('data-id'));
+          break;
+        case 'clear-local-backups':
+          confirmModal({
+            title: 'حذف النسخ الاحتياطية',
+            sub: 'سيُحذف كل النسخ المحلية. لا يمكن التراجع.',
+            confirmText: 'حذف',
+            danger: true,
+            onConfirm: () => {
+              try { localStorage.removeItem(BACKUP_STORE_KEY); } catch (e) {}
+              if (currentView === 'settings') renderView('settings');
+              toast('حُذفت النسخ الاحتياطية.', { icon: 'trash', title: 'تمّ' });
+            }
+          });
+          break;
         case 'import': $('#importFile').click(); break;
         case 'reset': resetAll(); break;
         case 'install': installApp(); break;
@@ -2668,6 +2811,7 @@
         updateHeader();
         if (currentView === 'today' || currentView === 'path' || currentView === 'journal') renderView(currentView);
         toast('يومٌ جديد — جدّد النية.', { title: weekdayName(new Date()), icon: 'sun' });
+        backupReminder();
       }
       checkReminders(false);
       updatePrayerCountdown();

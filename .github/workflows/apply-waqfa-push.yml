@@ -1,0 +1,23 @@
+name: apply waqfa push
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+jobs:
+  apply:
+    if: github.event.head_commit.message == 'apply waqfa push css'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply patch and push
+        run: |
+          git checkout -B main origin/main
+          git config user.name "Fathi123-max"
+          git config user.email "Fathi123-max@users.noreply.github.com"
+          git apply waqfa-push.patch
+          git add css/style.css js/app.js sw.js
+          git commit -m "إصلاح عرض النسخ الاحتياطية على الهاتف ومنع تغطية التوست"
+          git rm -q waqfa-push.patch .github/workflows/apply-waqfa-push.yml
+          git commit -m "remove temp push files"
+          git push origin main

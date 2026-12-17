@@ -1,0 +1,22 @@
+name: apply-waqfa-push
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+jobs:
+  apply:
+    if: github.event.head_commit.message == 'apply backup patch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply patch
+        run: |
+          git apply waqfa-push.patch
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          rm waqfa-push.patch .github/workflows/apply-waqfa-push.yml
+          git add -A
+          git diff --cached --quiet && exit 1 || true
+          git commit -m "نسخ احتياطية محلية تلقائية مع تنبيه عند امتلاء التخزين"
+          git push

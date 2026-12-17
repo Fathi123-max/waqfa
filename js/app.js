@@ -1517,7 +1517,7 @@
         const whenStr = when ? esc(gregorianDate(when)) + ' · ' + esc(pad(when.getHours()) + ':' + pad(when.getMinutes())) : '';
         const days = b.state && b.state.days ? Object.keys(b.state.days).length : 0;
         const lvl = b.state ? (Number(b.state.level) || 0) + 1 : '';
-        return `<div class="reminder-row" style="align-items:center">
+        return `<div class="backup-row">
           <span class="r-txt"><b>${esc(label)}</b><span>${esc(whenStr)} — ${arNum(days)} يومًا · مستوى ${arNum(lvl)}</span></span>
           <button type="button" class="btn btn-sm btn-ghost" data-act="restore-backup" data-id="${esc(b.id)}">استعادة</button>
         </div>`;

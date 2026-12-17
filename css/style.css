@@ -591,6 +591,13 @@ select.timeinput { appearance: none; -webkit-appearance: none; cursor: pointer; 
 .reminder-row .r-txt { flex: 1; min-width: 0; }
 .reminder-row .r-txt b { display: block; font-size: 12.5px; }
 .reminder-row .r-txt span { font-size: 10.5px; color: var(--muted); display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* صفوف النسخ الاحتياطية المحلية: النص وزر الاستعادة في صف واحد على كل المقاسات */
+.backup-row { display: flex; align-items: center; gap: 10px; padding: 11px 0; border-bottom: 1px solid var(--line-soft); }
+.backup-row:last-child { border-bottom: 0; }
+.backup-row .r-txt { flex: 1; min-width: 0; }
+.backup-row .r-txt b { display: block; font-size: 12.5px; }
+.backup-row .r-txt span { font-size: 10.5px; color: var(--muted); display: block; line-height: 1.7; }
+.backup-row .btn { flex: none; }
 .r-del { color: var(--faint); width: 30px; height: 30px; border-radius: 9px; display: grid; place-content: center; flex: none; }
 .r-del:hover { color: var(--danger); background: var(--danger-dim); }
 .r-del .ico { width: 15px; height: 15px; }
@@ -952,4 +959,9 @@ button.dhikr:active { background: var(--gold-dim); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
 }
-@media (min-width: 720px) { .install-hint { bottom: 96px; } }
+/* لا يغطي شريط التثبيت رسائل التوست، ومنها رسائل النسخ الاحتياطي */
+body:has(.install-hint) .toast-stack { bottom: calc(var(--nav-h) + 78px + env(safe-area-inset-bottom)); }
+@media (min-width: 720px) {
+  .install-hint { bottom: 96px; }
+  body:has(.install-hint) .toast-stack { bottom: 152px; }
+}

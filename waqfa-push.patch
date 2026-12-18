@@ -1,0 +1,90 @@
+diff --git a/index.html b/index.html
+index 94393dd..22ac7d1 100644
+--- a/index.html
++++ b/index.html
+@@ -6,6 +6,25 @@
+   <title>وقفة مع النفس — حاسبوا أنفسكم قبل أن تُحاسبوا</title>
+   <meta name="description" content="برنامج متدرّج لمحاسبة النفس: الفرائض والسنن والقرآن والذكر والأخلاق، بمستويات ستّة، وتذكيرات يومية، وسجلّ خاص لا يراه أحد." />
+   <meta name="theme-color" content="#07130F" />
++  <link rel="canonical" href="https://fathi123-max.github.io/waqfa/" />
++
++  <!-- مشاركة اجتماعية (Open Graph / Twitter) -->
++  <meta property="og:type" content="website" />
++  <meta property="og:site_name" content="وَقْفة — وقفة مع النفس" />
++  <meta property="og:title" content="وَقْفة — وقفة مع النفس" />
++  <meta property="og:description" content="برنامج عربي مجاني لمحاسبة النفس: الفرائض والسنن والقرآن والذكر، بمستويات ستّة، وتذكيرات يومية، وسجلّ خاص على جهازك لا يراه أحد." />
++  <meta property="og:url" content="https://fathi123-max.github.io/waqfa/" />
++  <meta property="og:locale" content="ar_AR" />
++  <meta property="og:image" content="https://fathi123-max.github.io/waqfa/og-image.jpg" />
++  <meta property="og:image:type" content="image/jpeg" />
++  <meta property="og:image:width" content="1200" />
++  <meta property="og:image:height" content="630" />
++  <meta property="og:image:alt" content="وَقْفة — وقفة مع النفس: برنامج لمحاسبة النفس، مجاني ويعمل دون اتصال" />
++  <meta name="twitter:card" content="summary_large_image" />
++  <meta name="twitter:title" content="وَقْفة — وقفة مع النفس" />
++  <meta name="twitter:description" content="برنامج عربي مجاني لمحاسبة النفس: الفرائض والسنن والقرآن والذكر، بمستويات ستّة، وتذكيرات يومية، وسجلّ خاص على جهازك لا يراه أحد." />
++  <meta name="twitter:image" content="https://fathi123-max.github.io/waqfa/og-image.jpg" />
++  <meta name="twitter:image:alt" content="وَقْفة — وقفة مع النفس" />
+   <meta name="color-scheme" content="dark light" />
+   <meta name="apple-mobile-web-app-capable" content="yes" />
+   <meta name="mobile-web-app-capable" content="yes" />
+diff --git a/js/app.js b/js/app.js
+index a7bc0eb..da63a9a 100644
+--- a/js/app.js
++++ b/js/app.js
+@@ -1675,6 +1675,28 @@
+     setTimeout(() => { const el = document.getElementById('pinNew'); if (el) el.focus({ preventScroll: true }); }, 80);
+   }
+ 
++  function copyShareLink() {
++    const url = 'https://fathi123-max.github.io/waqfa/';
++    if (navigator.clipboard && navigator.clipboard.writeText) {
++      navigator.clipboard.writeText(url)
++        .then(() => toast('نُسخ رابط البرنامج. شاركه مع من تحب.', { type: 'good', icon: 'sparkle', title: 'تمّ' }))
++        .catch(() => toast(url, { icon: 'info', title: 'رابط البرنامج', duration: 7000 }));
++    } else {
++      toast(url, { icon: 'info', title: 'رابط البرنامج', duration: 7000 });
++    }
++  }
++
++  function shareApp() {
++    const url = 'https://fathi123-max.github.io/waqfa/';
++    const text = 'وَقْفة — وقفة مع النفس: برنامج عربي مجاني لمحاسبة النفس، يعمل دون اتصال ويحفظ بياناتك على جهازك فقط.';
++    if (navigator.share) {
++      navigator.share({ title: 'وَقْفة — وقفة مع النفس', text: text, url: url })
++        .catch(err => { if (!err || err.name !== 'AbortError') copyShareLink(); });
++    } else {
++      copyShareLink();
++    }
++  }
++
+   function renderSettings() {
+     const perm = notifyPermission();
+     const permLabel = perm === 'granted' ? 'مفعّلة' : perm === 'denied' ? 'مرفوضة من المتصفح' : perm === 'unsupported' ? 'غير مدعومة هنا' : 'تحتاج إذنًا';
+@@ -1807,6 +1829,7 @@
+         <p class="about-quote">﴿ وَلْتَنظُرْ نَفْسٌ مَّا قَدَّمَتْ لِغَدٍ ﴾</p>
+         <p class="small muted center" style="line-height:2">وقفَة برنامجٌ شخصي لمحاسبة النفس،<br>لا يراه أحدٌ إلا الله. الإصدار ${esc(PROGRAM.version)}</p>
+         <div class="btn-row mt-12" style="justify-content:center">
++          <button type="button" class="btn btn-sm btn-gold" data-act="share-app">${icon('sparkle')} شارك وقفة مع من تحب</button>
+           <button type="button" class="btn btn-sm btn-ghost" data-act="open-guide">${icon('info')} دليل البرنامج</button>
+         </div>
+       </section>
+@@ -2683,6 +2706,7 @@
+         case 'add-reminder': addReminder(); break;
+         case 'del-reminder': deleteReminder(actEl.getAttribute('data-id')); break;
+         case 'export': exportData(); break;
++        case 'share-app': shareApp(); break;
+         case 'export-csv': exportCSV(); break;
+         case 'create-local-backup': {
+           const snap = createLocalBackup('manual');
+diff --git a/sw.js b/sw.js
+index 495c334..6909fb2 100644
+--- a/sw.js
++++ b/sw.js
+@@ -1,5 +1,5 @@
+ /* وَقْفَة — Service Worker */
+-const VERSION = 'waqfa-v1.3.2';
++const VERSION = 'waqfa-v1.3.3';
+ const SHELL = [
+   './',
+   './index.html',

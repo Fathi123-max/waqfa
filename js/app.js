@@ -1675,6 +1675,28 @@
     setTimeout(() => { const el = document.getElementById('pinNew'); if (el) el.focus({ preventScroll: true }); }, 80);
   }
 
+  function copyShareLink() {
+    const url = 'https://fathi123-max.github.io/waqfa/';
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(url)
+        .then(() => toast('نُسخ رابط البرنامج. شاركه مع من تحب.', { type: 'good', icon: 'sparkle', title: 'تمّ' }))
+        .catch(() => toast(url, { icon: 'info', title: 'رابط البرنامج', duration: 7000 }));
+    } else {
+      toast(url, { icon: 'info', title: 'رابط البرنامج', duration: 7000 });
+    }
+  }
+
+  function shareApp() {
+    const url = 'https://fathi123-max.github.io/waqfa/';
+    const text = 'وَقْفة — وقفة مع النفس: برنامج عربي مجاني لمحاسبة النفس، يعمل دون اتصال ويحفظ بياناتك على جهازك فقط.';
+    if (navigator.share) {
+      navigator.share({ title: 'وَقْفة — وقفة مع النفس', text: text, url: url })
+        .catch(err => { if (!err || err.name !== 'AbortError') copyShareLink(); });
+    } else {
+      copyShareLink();
+    }
+  }
+
   function renderSettings() {
     const perm = notifyPermission();
     const permLabel = perm === 'granted' ? 'مفعّلة' : perm === 'denied' ? 'مرفوضة من المتصفح' : perm === 'unsupported' ? 'غير مدعومة هنا' : 'تحتاج إذنًا';
@@ -1807,6 +1829,7 @@
         <p class="about-quote">﴿ وَلْتَنظُرْ نَفْسٌ مَّا قَدَّمَتْ لِغَدٍ ﴾</p>
         <p class="small muted center" style="line-height:2">وقفَة برنامجٌ شخصي لمحاسبة النفس،<br>لا يراه أحدٌ إلا الله. الإصدار ${esc(PROGRAM.version)}</p>
         <div class="btn-row mt-12" style="justify-content:center">
+          <button type="button" class="btn btn-sm btn-gold" data-act="share-app">${icon('sparkle')} شارك وقفة مع من تحب</button>
           <button type="button" class="btn btn-sm btn-ghost" data-act="open-guide">${icon('info')} دليل البرنامج</button>
         </div>
       </section>
@@ -2683,6 +2706,7 @@
         case 'add-reminder': addReminder(); break;
         case 'del-reminder': deleteReminder(actEl.getAttribute('data-id')); break;
         case 'export': exportData(); break;
+        case 'share-app': shareApp(); break;
         case 'export-csv': exportCSV(); break;
         case 'create-local-backup': {
           const snap = createLocalBackup('manual');
